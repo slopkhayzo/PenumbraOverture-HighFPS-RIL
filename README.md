@@ -37,7 +37,8 @@ the game.
 
 The fix was tested on the GOG build from a new game through the mines to the
 Workshop, Office, Storage, and Refinery, including the dog and its ragdoll,
-mostly at 350 FPS with a shorter run at 90 FPS. The spider, the worm, and later
+mostly at 350 FPS with a shorter run at 90 FPS. The Steam version was also
+checked with a short session from the Shafts to the Office. The spider, the worm, and later
 levels are untested. Anything the plugin does not recognise keeps its original
 60 Hz motion.
 
@@ -52,6 +53,12 @@ The validated release target is the GOG Windows build:
 | --- | --- |
 | GOG build ID | `51164687961892695` |
 | `Penumbra.exe` SHA-256 | `AB93DF7DA5D7CB259E23656BC05B69C1224728FB42CD5810011C4B9FCCCFABB9` |
+
+The Steam version (`Penumbra.exe` SHA-256
+`95ACB863441A17E701AF2CD1B1EF301C55C1AC620269A167275580EB6954A448`) is the
+same build wrapped in Steam's DRM; once running, its game code is identical to
+the GOG build's, and the plugin loads and hooks it the same way. Install into
+`steamapps\common\Penumbra Overture\redist`.
 
 Other storefronts and revisions may work but are untested. On startup the
 plugin verifies every required engine signature and import instead of relying
