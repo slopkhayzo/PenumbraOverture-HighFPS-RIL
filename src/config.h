@@ -20,6 +20,7 @@ struct FeatureSettings {
     bool mouseAxisCorrection = false;
     bool interactionCursorInterpolation = false;
     bool guiMouseOverlay = false;
+    bool rawMouse = false;
 };
 
 struct Settings {
@@ -32,6 +33,9 @@ struct Settings {
     FeatureSettings features{};
 };
 
+// true/1/yes/on, false/0/no/off; anything else, or no such key: the fallback.
+[[nodiscard]] bool ReadBool(const std::wstring& path, const wchar_t* section,
+                            const wchar_t* key, bool fallback) noexcept;
 [[nodiscard]] Settings LoadSettings(const std::wstring& path) noexcept;
 [[nodiscard]] bool AnyBehaviorFeatureEnabled(const FeatureSettings& features) noexcept;
 

@@ -23,6 +23,13 @@ namespace pofps::telemetry {
                            bool mouseAxisCorrectionEnabled,
                            bool interactionCursorInterpolationEnabled,
                            bool guiMouseOverlayEnabled,
+                           bool sessionActive,
+                           bool traceActive,
+                           // Non-null: the render thread is enabled.
+                           void* fetchOcclusionQueries,
+                           // Non-null: the matrix arena is enabled.
+                           void* renderListAdd,
+                           bool concurrent, double presentDelayMs,
                            std::wstring& error) noexcept;
 void Shutdown() noexcept;
 

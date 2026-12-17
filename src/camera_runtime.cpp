@@ -4,7 +4,9 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 
@@ -174,6 +176,36 @@ bool Runtime::ReadPose(void* camera, Pose& pose,
 
 bool Runtime::SetPose(void* camera, const Pose& pose,
                       const AngularLimits& limits) const noexcept {
+    if (camera != nullptr && camera == writeTarget_ && IsFinite(pose)) {
+        // The proxy: write the fields as cCamera3D's setters do (pitch and yaw
+        // clamped to nonzero limits; view and move matrices marked stale),
+        // without its embedded node, which is shared with the live camera.
+        constexpr std::ptrdiff_t kViewUpdated = 0x8D1;
+        constexpr std::ptrdiff_t kMoveUpdated = 0x8D3;
+        Pose target = pose;
+        if (limits.yawHigh != 0.0F || limits.yawLow != 0.0F) {
+            target.yaw = RebaseAngleNear(target.yaw, authoritativePose_.yaw);
+        }
+        AngularLimits own{};
+        Pose ignored{};
+        if (!ReadPose(camera, ignored, &own)) {
+            return false;
+        }
+        if (own.pitchHigh != 0.0F || own.pitchLow != 0.0F) {
+            target.pitch = (std::min)((std::max)(target.pitch, own.pitchLow), own.pitchHigh);
+        }
+        if (own.yawHigh != 0.0F || own.yawLow != 0.0F) {
+            target.yaw = (std::min)((std::max)(target.yaw, own.yawLow), own.yawHigh);
+        }
+        auto* bytes = static_cast<std::uint8_t*>(camera);
+        std::memcpy(bytes + kCameraPositionOffset, &target.position, sizeof(target.position));
+        std::memcpy(bytes + kCameraPitchOffset, &target.pitch, sizeof(float));
+        std::memcpy(bytes + kCameraYawOffset, &target.yaw, sizeof(float));
+        std::memcpy(bytes + kCameraRollOffset, &target.roll, sizeof(float));
+        bytes[kViewUpdated] = 1;
+        bytes[kMoveUpdated] = 1;
+        return true;
+    }
     if (camera == nullptr || !IsFinite(pose) ||
         functions_.setPosition == nullptr || functions_.setPitch == nullptr ||
         functions_.setYaw == nullptr || functions_.setRoll == nullptr) {
@@ -221,7 +253,9 @@ FrameResult Runtime::Apply(void* scene, const std::uint64_t tickSerial,
 
     Pose current{};
     AngularLimits limits{};
-    if (!ReadPose(selected, current, &limits)) {
+    // The proxy holds what was last published; the tick may be moving the
+    // live camera right now.
+    if (!ReadPose(writeTarget_ != nullptr ? writeTarget_ : selected, current, &limits)) {
         history_.Reset();
         camera_ = nullptr;
         return FrameResult::invalidCamera;
@@ -247,7 +281,7 @@ FrameResult Runtime::Apply(void* scene, const std::uint64_t tickSerial,
 
     authoritativePose_ = current;
     authoritativeLimits_ = limits;
-    overriddenCamera_ = selected;
+    overriddenCamera_ = writeTarget_ != nullptr ? writeTarget_ : selected;
     if (!SetPose(overriddenCamera_, sampled.pose, authoritativeLimits_)) {
         (void)SetPose(overriddenCamera_, authoritativePose_,
                       authoritativeLimits_);

@@ -214,6 +214,31 @@ FrameResult Runtime::Apply(void* const player,
     return FrameResult::applied;
 }
 
+bool Runtime::Present(const clock::Sample& sample, const Position& tickPosition,
+                      Position& presented) const noexcept {
+    if (!hasIdentity_ || count_ == 0 || sample.kind != clock::SampleKind::interpolated ||
+        sample.generation != generation_ ||
+        !NearlyEqual(At(count_ - 1U).position, tickPosition)) {
+        return false;
+    }
+    const Snapshot* older = nullptr;
+    const Snapshot* newer = nullptr;
+    for (std::size_t index = 0; index < count_; ++index) {
+        const Snapshot& candidate = At(index);
+        if (candidate.serial == sample.olderSerial) {
+            older = &candidate;
+        }
+        if (candidate.serial == sample.newerSerial) {
+            newer = &candidate;
+        }
+    }
+    if (older == nullptr || newer == nullptr) {
+        return false;
+    }
+    presented = Interpolate(older->position, newer->position, sample.alpha);
+    return true;
+}
+
 FrameResult Runtime::Restore() noexcept {
     if (!overrideActive_) {
         return FrameResult::restored;

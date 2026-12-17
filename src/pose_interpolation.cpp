@@ -3,7 +3,6 @@
 #include <cmath>
 
 namespace pofps::pose {
-namespace {
 
 bool IsDiscontinuous(const Pose& older, const Pose& newer,
                      const std::uint64_t serialDelta) noexcept {
@@ -36,8 +35,6 @@ bool IsDiscontinuous(const Pose& older, const Pose& newer,
     }
     return false;
 }
-
-} // namespace
 
 bool IsValidMatrix(const transform::Matrix& matrix) noexcept {
     for (const float value : matrix.values) {

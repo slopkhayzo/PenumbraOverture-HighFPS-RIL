@@ -48,4 +48,23 @@ struct Mapping {
                                              Mapping& mapping,
                                              std::wstring& error) noexcept;
 
+// Only needed by recorded test sessions; resolved separately so that a
+// mismatch here never disables the plugin's own features.
+struct SessionMapping {
+    void* mainMenuSetActive = nullptr;
+    void* saveHandlerLoadGameFromFile = nullptr;
+};
+[[nodiscard]] bool ResolveSessionMapping(HMODULE executable,
+                                         SessionMapping& mapping,
+                                         std::wstring& error) noexcept;
+
+// Only needed by the render thread; resolved separately like the session's.
+struct RenderThreadMapping {
+    void* fetchOcclusionQueries = nullptr;
+    void* renderListAdd = nullptr;
+};
+[[nodiscard]] bool ResolveRenderThreadMapping(HMODULE executable,
+                                              RenderThreadMapping& mapping,
+                                              std::wstring& error) noexcept;
+
 } // namespace pofps::target

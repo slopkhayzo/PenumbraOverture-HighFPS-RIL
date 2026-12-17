@@ -8,7 +8,6 @@
 #include <string_view>
 
 namespace pofps {
-namespace {
 
 bool ReadBool(const std::wstring& path, const wchar_t* section,
               const wchar_t* key, const bool fallback) noexcept {
@@ -43,8 +42,6 @@ bool ReadBool(const std::wstring& path, const wchar_t* section,
     }
     return fallback;
 }
-
-} // namespace
 
 Settings LoadSettings(const std::wstring& path) noexcept {
     Settings result{};
@@ -85,6 +82,7 @@ Settings LoadSettings(const std::wstring& path) noexcept {
     f.interactionCursorInterpolation = ReadBool(
         path, L"Features", L"InteractionCursorInterpolation", false);
     f.guiMouseOverlay = ReadBool(path, L"Features", L"GuiMouseOverlay", false);
+    f.rawMouse = ReadBool(path, L"Features", L"RawMouse", false);
 
     result.targetFps = std::clamp(
         static_cast<int>(GetPrivateProfileIntW(
@@ -100,7 +98,7 @@ bool AnyBehaviorFeatureEnabled(const FeatureSettings& f) noexcept {
            f.ragdollPoseInterpolation || f.particleInterpolation ||
            f.imageTrailTiming || f.motionBlurTiming || f.mouseOverlay ||
            f.mouseAxisCorrection || f.interactionCursorInterpolation ||
-           f.guiMouseOverlay;
+           f.guiMouseOverlay || f.rawMouse;
 }
 
 } // namespace pofps

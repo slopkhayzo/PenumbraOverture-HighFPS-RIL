@@ -207,6 +207,45 @@ constexpr std::array<std::uint8_t, 40> kPlayerAddPitch = {
     0x74, 0x39, 0x8B, 0x4E, 0x74, 0x8B, 0x91, 0x88,
 };
 
+// Test sessions (render-thread plan, Phase 0). cMainMenu::SetActive through
+// its `cmp byte ptr [esi+0xC0], al` (mbActive); the main menu's Continue button
+// calls it with false (cInit +0x1D8) and then LoadGameFromFile (cInit +0x19C).
+constexpr std::array<std::uint8_t, 40> kMainMenuSetActive = {
+    0x6A, 0xFF, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+    0x68, 0xF7, 0x5D, 0x60, 0x00, 0x50, 0x8A, 0x44,
+    0x24, 0x10, 0x64, 0x89, 0x25, 0x00, 0x00, 0x00,
+    0x00, 0x83, 0xEC, 0x48, 0x53, 0x55, 0x56, 0x8B,
+    0xF1, 0x38, 0x86, 0xC0, 0x00, 0x00, 0x00, 0x57,
+};
+// cSaveHandler::LoadGameFromFile(const tWString&), through its first call
+// argument (DrawLoadingScreen's empty name).
+constexpr std::array<std::uint8_t, 40> kSaveHandlerLoadGameFromFile = {
+    0x6A, 0xFF, 0x68, 0x1B, 0x8C, 0x60, 0x00, 0x64,
+    0xA1, 0x00, 0x00, 0x00, 0x00, 0x50, 0x64, 0x89,
+    0x25, 0x00, 0x00, 0x00, 0x00, 0x83, 0xEC, 0x60,
+    0xA1, 0x28, 0x8B, 0x69, 0x00, 0x53, 0x55, 0x56,
+    0x57, 0x8B, 0xF1, 0x68, 0xD8, 0xD9, 0x63, 0x00,
+};
+
+// cRenderer3D::FetchOcclusionQueries, through `mov ecx,[edi+0x348]` (the
+// renderer's mpRenderList). cGame::Run calls it right after SwapBuffers.
+constexpr std::array<std::uint8_t, 32> kRendererFetchOcclusionQueries = {
+    0x83, 0xEC, 0x0C, 0x57, 0x8B, 0xF9, 0x8A, 0x47,
+    0x0C, 0x84, 0xC0, 0x74, 0x0D, 0x68, 0x24, 0xB2,
+    0x64, 0x00, 0xE8, 0x99, 0x49, 0xFC, 0xFF, 0x83,
+    0xC4, 0x04, 0x8B, 0x8F, 0x48, 0x03, 0x00, 0x00,
+};
+
+// cRenderList::Add(iRenderable*), through IsVisible (+0x1C) and mpGraphics
+// (+0x2EC): every object the render list update draws passes through it.
+constexpr std::array<std::uint8_t, 40> kRenderListAdd = {
+    0x83, 0xEC, 0x20, 0x53, 0x8B, 0x5C, 0x24, 0x28,
+    0x8B, 0x03, 0x55, 0x8B, 0xE9, 0x8B, 0xCB, 0xFF,
+    0x50, 0x1C, 0x84, 0xC0, 0x75, 0x08, 0x5D, 0x5B,
+    0x83, 0xC4, 0x20, 0xC2, 0x04, 0x00, 0x8B, 0x8D,
+    0xEC, 0x02, 0x00, 0x00, 0x56, 0x8B, 0x71, 0x18,
+};
+
 bool RangeIsInImage(const std::size_t imageSize, const std::size_t offset,
                     const std::size_t size) noexcept {
     return offset <= imageSize && size <= imageSize - offset;
@@ -437,6 +476,70 @@ bool ResolveInitialLoopMapping(const HMODULE executable, Mapping& mapping,
         return false;
     }
     return true;
+}
+
+bool ResolveSessionMapping(const HMODULE executable, SessionMapping& mapping,
+                           std::wstring& error) noexcept {
+    mapping = {};
+    if (executable == nullptr) {
+        error = L"Main executable module is unavailable";
+        return false;
+    }
+    const auto* imageBase = reinterpret_cast<const std::uint8_t*>(executable);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(
+        imageBase + static_cast<std::size_t>(dos->e_lfanew));
+    const IMAGE_SECTION_HEADER* text = nullptr;
+    const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        if (std::memcmp(sections[index].Name, ".text", 5) == 0) {
+            text = &sections[index];
+            break;
+        }
+    }
+    if (text == nullptr) {
+        error = L"Executable .text section is invalid";
+        return false;
+    }
+    if (!ResolveSignature(imageBase, *text,
+                          {kMainMenuSetActive, L"cMainMenu::SetActive"},
+                          mapping.mainMenuSetActive, error) ||
+        !ResolveSignature(imageBase, *text,
+                          {kSaveHandlerLoadGameFromFile,
+                           L"cSaveHandler::LoadGameFromFile"},
+                          mapping.saveHandlerLoadGameFromFile, error)) {
+        mapping = {};
+        return false;
+    }
+    return true;
+}
+
+bool ResolveRenderThreadMapping(const HMODULE executable,
+                                RenderThreadMapping& mapping,
+                                std::wstring& error) noexcept {
+    mapping = {};
+    if (executable == nullptr) {
+        error = L"Main executable module is unavailable";
+        return false;
+    }
+    const auto* imageBase = reinterpret_cast<const std::uint8_t*>(executable);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(
+        imageBase + static_cast<std::size_t>(dos->e_lfanew));
+    const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        if (std::memcmp(sections[index].Name, ".text", 5) == 0) {
+            return ResolveSignature(imageBase, sections[index],
+                                    {kRendererFetchOcclusionQueries,
+                                     L"cRenderer3D::FetchOcclusionQueries"},
+                                    mapping.fetchOcclusionQueries, error) &&
+                   ResolveSignature(imageBase, sections[index],
+                                    {kRenderListAdd, L"cRenderList::Add"},
+                                    mapping.renderListAdd, error);
+        }
+    }
+    error = L"Executable .text section is invalid";
+    return false;
 }
 
 } // namespace pofps::target

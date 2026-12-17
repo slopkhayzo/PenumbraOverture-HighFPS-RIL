@@ -75,6 +75,10 @@ class History {
 [[nodiscard]] bool IsValid(const Pose& pose) noexcept;
 [[nodiscard]] bool NearlyEqual(const Pose& left, const Pose& right,
                                float epsilon = 1.0e-5F) noexcept;
+// A bone moved further than an animation can in serialDelta ticks (a teleport
+// or an animation cut). Both poses have the same bone count.
+[[nodiscard]] bool IsDiscontinuous(const Pose& older, const Pose& newer,
+                                   std::uint64_t serialDelta) noexcept;
 [[nodiscard]] bool Interpolate(const Pose& older, const Pose& newer,
                                double alpha, Pose& result) noexcept;
 

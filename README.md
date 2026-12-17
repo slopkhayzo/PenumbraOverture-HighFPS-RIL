@@ -16,9 +16,17 @@ The game already has a switch that removes its 60 FPS limit, but everything
 then still moves in 60 Hz steps. The plugin turns that limit off and smooths
 what is drawn between game updates.
 
+Since version 2.0 the game also draws on its own thread. Before, every game
+update (60 times a second) held up the frame it fell on, which at high frame
+rates was visible as a slight, regular unevenness when looking around.
+
 ## Features
 
-- Smooth camera movement and raw mouse look
+- Drawing on a separate thread, so game updates no longer delay frames
+- Smooth camera movement and raw mouse look, also with the hammer or pickaxe
+  out (between swings)
+- Mouse movement counted once: the game's SDL library counts some movement
+  twice with fast-polling mice (500 Hz and up), more often at high frame rates
 - Presentation-rate cursors in the main menu, inventory, notebook, keypad, and
   death screen, and for the in-world hand/item cursor
 - Interpolated first-person flashlight, glowstick, and held tools and weapons
@@ -92,6 +100,11 @@ instead.
 
 The plugin always looks for its INI beside the ASI.
 
+### Updating from 1.0
+
+Replace both files, the ASI and the INI. With the old INI the plugin runs, but
+keeps drawing the way 1.0 did: the new `[RenderThread]` setting is missing.
+
 ## Usage
 
 The plugin does not limit the frame rate. Enable the game's VSync or use an
@@ -99,10 +112,21 @@ external frame-rate cap; otherwise the game renders as fast as the machine
 allows.
 
 The supplied INI enables every validated fix, and each one has its own switch.
-`MouseAxisCorrection` is the one setting that changes how the game feels: the
-original game turns faster horizontally than vertically on widescreen
-displays, and this makes the two equal. Set it to `false` for the original
-behaviour.
+Two settings change how the game feels:
+
+- `MouseAxisCorrection`: the original game turns faster horizontally than
+  vertically on widescreen displays; this makes the two equal.
+- `RawMouse`: the game's SDL library can count a mouse movement twice, the more
+  often the faster the mouse reports (500 Hz and up) and the higher the frame
+  rate. The view then jumps and turns too far. With `RawMouse` the plugin reads
+  the mouse itself. The Windows pointer speed still applies; Windows' pointer
+  acceleration ("Enhance pointer precision") does not.
+
+Set either to `false` for the original behaviour.
+
+`Enabled` under `[RenderThread]` draws on a separate thread. Set it to `false`
+to draw the way 1.0 did; try that first if you see graphical problems, and
+please report them.
 
 The log is written beside the plugin as `PenumbraOverture.FPSFix.log`. Setting
 `Enabled = true` under `[Telemetry]` adds periodic counters and timings, which
@@ -146,6 +170,13 @@ is done, so nothing the simulation reads is ever changed.
 Mouse look is the one exception to "between the last two states": new mouse
 movement is shown on the camera immediately and handed to the next game update
 exactly once, so looking around does not lag behind by an update.
+
+With the render thread on, the game's own thread runs the 60 Hz updates and
+hands over a copy of what is needed to draw after each one. The render thread
+draws from those copies as often as it can. A frame therefore no longer has to
+wait for an update to finish. In return, the picture is shown a few
+milliseconds later (as long as an update usually takes, at most 12 ms); mouse
+look is not delayed by this.
 
 ## Third-party software
 

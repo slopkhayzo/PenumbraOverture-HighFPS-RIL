@@ -40,6 +40,11 @@ class Runtime {
     [[nodiscard]] FrameResult Apply(
         void* player, const clock::Sample& clockSample) noexcept;
     [[nodiscard]] FrameResult Restore() noexcept;
+    // Where a frame shows the cursor, without writing it into the player.
+    // False unless the newest captured tick left it at `tickPosition` and the
+    // clock sample's two ticks are known.
+    [[nodiscard]] bool Present(const clock::Sample& clockSample, const Position& tickPosition,
+                               Position& presented) const noexcept;
 
     [[nodiscard]] static bool IsEligiblePlayerState(int state) noexcept;
 

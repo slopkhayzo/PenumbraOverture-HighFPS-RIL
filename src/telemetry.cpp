@@ -2,6 +2,9 @@
 
 #include "camera_runtime.h"
 #include "entity_root_runtime.h"
+#include "frame_capture.h"
+#include "frame_trace.h"
+#include "guarded_memory.h"
 #include "frame_cadence.h"
 #include "gui_cursor_runtime.h"
 #include "hands_runtime.h"
@@ -13,10 +16,18 @@
 #include "mouse_preview_math.h"
 #include "particle_runtime.h"
 #include "pose_runtime.h"
+#include "present_schedule.h"
 #include "presentation_clock.h"
+#include "melee_look.h"
+#include "query_watch.h"
+#include "raw_mouse.h"
+#include "render_state.h"
+#include "render_thread.h"
+#include "session_runtime.h"
 #include "world_runtime.h"
 
 #include <MinHook.h>
+#include <intrin.h>
 #include <Windows.h>
 
 #include <algorithm>
@@ -72,6 +83,73 @@ DWORD g_reportIntervalMs = 5000;
 bool g_installed = false;
 bool g_telemetryEnabled = false;
 bool g_renderUnlockEnabled = false;
+bool g_sessionActive = false;
+bool g_traceActive = false;
+bool g_renderThreadInstalled = false;
+// Set on the main thread when it polled the mouse for a frame it hands to the
+// render thread (SDL must be pumped on the window's thread).
+bool g_presentationMousePolled = false;
+using FetchOcclusionQueriesFn = void(__fastcall*)(void* self, void*);
+using RenderListAddFn = bool(__fastcall*)(void* list, void*, void* object);
+RenderListAddFn g_renderListAdd = nullptr;
+void* g_invModelMatrixTrampoline = nullptr;
+
+bool __fastcall RenderListAddDetour(void* list, void*, void* object) {
+    render_state::OnRenderListAdd(object);
+    return g_renderListAdd(list, nullptr, object);
+}
+FetchOcclusionQueriesFn g_fetchOcclusionQueries = nullptr;
+// Phase 3: what the render thread's frame loop draws with, captured from the
+// last serial frame, and mouse counts the main thread acquired while it waited
+// for the next tick (SDL is pumped on the window's thread only).
+void* g_game = nullptr;
+void* g_loopScene = nullptr;
+void* g_loopUpdater = nullptr;
+void* g_loopRenderer = nullptr;
+std::int64_t g_lastLoopFrame = 0;
+float g_lastRenderFrameTime = 1.0F / 60.0F;
+std::atomic<int> g_rawMouseX{0};
+std::atomic<int> g_rawMouseY{0};
+
+// Phase 7: in play, the tick runs beside the frames, without the world lock.
+// A finished tick (its list, copies and GUI queue built) is handed over with
+// g_tickReady; from then until a frame has published it (ready false again)
+// the main thread changes nothing, so the frame may read live state while it
+// does. Taking the world lock (EscalateWorld) ends that for the rest of the
+// tick: its result is then published by the main thread, as without Phase 7.
+bool g_concurrent = false;
+std::atomic<bool> g_tickReady{false};
+bool g_tickBeside = false;         // main: this tick started without the lock
+bool g_publishNow = false;         // main: frames may not draw the older state any more
+bool g_handOver = false;           // main: built, to be handed over when the thread idles
+bool g_commitOutstanding = false;  // a finished tick frames do not know of yet
+double g_readyDueMs = 0.0;         // the tick handed over: when it was due
+double g_readyStepMs = 0.0;
+// The tick frames show (written while publishing).
+std::uint64_t g_shownTickSerial = 0;
+std::int64_t g_shownSessionTick = -1;
+double g_shownDueMs = 0.0;
+double g_shownStepMs = 0.0;
+SRWLOCK g_fineClockLock = SRWLOCK_INIT;
+schedule::FineClock g_fineClock{};
+schedule::DelayControl g_delayControl{};  // main
+std::atomic<float> g_presentDelayMs{0.0F};
+
+struct ConcurrentStats {
+    std::uint64_t beside = 0;     // ticks started without the lock
+    std::uint64_t locked = 0;     // ticks with it
+    std::uint64_t handedOver = 0;
+    std::uint64_t forced = 0;     // published by the main thread: no frame had
+    std::uint64_t lateFrames = 0; // frames that had to hold the newest state
+    std::uint64_t frames = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(render_state::Conflict::count)> conflicts{};
+    double latenessSum = 0.0;
+    double latenessMax = 0.0;
+};
+ConcurrentStats g_concurrentStats{};
+// Mouse counts: the main thread moves them (raw, pending, delivered), frames
+// add up all a published tick does not know of yet.
+SRWLOCK g_mouseLock = SRWLOCK_INIT;
 bool g_cameraInterpolationEnabled = false;
 bool g_handsRootInterpolationEnabled = false;
 bool g_worldRootInterpolationEnabled = false;
@@ -194,6 +272,7 @@ struct MouseStats {
 MouseStats g_mouseStats{};
 mouse::RawCounts g_pendingMouseCounts{};
 mouse::RawCounts g_deliveredMouseCounts{};
+mouse::RawCounts g_inFlightMouseCounts{};  // delivered to a tick not published yet
 bool g_deliveryAwaitingButtonHandler = false;
 mouse::AngularDelta g_deliveryCandidate{};
 bool g_deliveryCandidateReady = false;
@@ -296,6 +375,12 @@ SdlGetTicksFn g_sdlGetTicks = nullptr;
 NewtonUpdateFn g_newtonUpdate = nullptr;
 SdlPollEventFn g_sdlPollEvent = nullptr;
 SdlGetRelativeMouseStateFn g_sdlGetRelativeMouseState = nullptr;
+
+// SDL's relative mouse state, with raw input's motion when [Features] RawMouse
+// applies (raw_mouse.h).
+std::uint8_t ReadRelativeMouse(int* x, int* y) noexcept {
+    return raw_mouse::Read(g_sdlGetRelativeMouseState, x, y);
+}
 SdlPumpEventsFn g_sdlPumpEvents = nullptr;
 MouseSdlUpdateFn g_mouseSdlUpdate = nullptr;
 ButtonHandlerUpdateFn g_buttonHandlerUpdate = nullptr;
@@ -382,8 +467,38 @@ void* CurrentPlayer() noexcept {
     return ReadObject<void*>(g_buttonHandler, kButtonHandlerPlayerOffset);
 }
 
+bool ReadLogicTimer(double& nextTickMs, double& stepMs) noexcept {
+    constexpr std::ptrdiff_t kNextTickOffset = 0x00;
+    constexpr std::ptrdiff_t kStepMillisecondsOffset = 0x08;
+    return g_logicTimer != nullptr &&
+           memory::TryReadAt(g_logicTimer, kNextTickOffset, nextTickMs) &&
+           memory::TryReadAt(g_logicTimer, kStepMillisecondsOffset, stepMs);
+}
+
+// The logic timer's clock with the performance counter's resolution.
+double FineNowMs() noexcept {
+    LARGE_INTEGER counter{};
+    AcquireSRWLockExclusive(&g_fineClockLock);
+    QueryPerformanceCounter(&counter);
+    const double now = g_fineClock.Update(
+        static_cast<double>(counter.QuadPart) * 1000.0 / static_cast<double>(g_qpcFrequency),
+        static_cast<double>(g_sdlGetTicks()));
+    ReleaseSRWLockExclusive(&g_fineClockLock);
+    return now;
+}
+
 clock::Sample EvaluatePresentationPhase(bool& timerPhaseValid) noexcept {
     double alpha = 0.0;
+    if (g_concurrent && g_sdlGetTicks != nullptr && g_qpcFrequency > 0) {
+        const double now = FineNowMs();
+        const double delay = g_presentDelayMs.load(std::memory_order_relaxed);
+        timerPhaseValid = schedule::ShownPhase(now, delay, g_shownDueMs, g_shownStepMs, alpha);
+        ++g_concurrentStats.frames;
+        if (timerPhaseValid && now - delay > g_shownDueMs + g_shownStepMs) {
+            ++g_concurrentStats.lateFrames;
+        }
+        return g_presentationClock.Evaluate(WallTimeSeconds(), alpha, timerPhaseValid);
+    }
     double rawAlpha = 0.0;
     timerPhaseValid = false;
     if (g_logicTimer != nullptr && g_sdlGetTicks != nullptr) {
@@ -514,7 +629,9 @@ MouseEligibility ReadEligibleMouseContext(MouseContext& context) noexcept {
         ReadObject<std::uint8_t>(death, kPlayerDeathActive) != 0) {
         return MouseEligibility::deadPlayer;
     }
-    if (ReadObject<std::int32_t>(context.player, kPlayerState) != 0) {
+    // The hammer turns the camera as empty hands do, except while swinging.
+    if (ReadObject<std::int32_t>(context.player, kPlayerState) != 0 &&
+        melee_look::Read(context.player) != melee_look::Look::turns) {
         return MouseEligibility::playerState;
     }
     context.camera = ReadObject<void*>(context.player, kPlayerCamera);
@@ -638,7 +755,36 @@ bool ReadMouseScreenSize(float& width, float& height) noexcept {
            height > 0.0F;
 }
 
+// Frames: the counts the state they show does not contain yet.
+mouse::RawCounts UnshownMouseCounts() noexcept {
+    if (!render_thread::LoopActive()) {
+        return g_pendingMouseCounts;
+    }
+    AcquireSRWLockShared(&g_mouseLock);
+    mouse::RawCounts counts = g_pendingMouseCounts;
+    counts.x += g_inFlightMouseCounts.x + g_rawMouseX.load(std::memory_order_relaxed);
+    counts.y += g_inFlightMouseCounts.y + g_rawMouseY.load(std::memory_order_relaxed);
+    ReleaseSRWLockShared(&g_mouseLock);
+    return counts;
+}
+
+// What the mouse does in the state frames show: with Phase 7 read when that
+// was published, for the tick may be changing it.
+MouseContext g_shownMouse{};
+MouseEligibility g_shownMouseEligibility = MouseEligibility::noButtonHandler;
+
+MouseEligibility ReadShownMouseContext(MouseContext& context) noexcept {
+    if (!g_concurrent) {
+        return ReadEligibleMouseContext(context);
+    }
+    context = g_shownMouse;
+    return g_shownMouseEligibility;
+}
+
 void PollPresentationMouse() noexcept {
+    if (render_thread::LoopActive()) {
+        return;  // the main thread polls while it waits for its next tick
+    }
     MouseContext context{};
     const MouseEligibility eligibility = ReadEligibleMouseContext(context);
     if (eligibility != MouseEligibility::eligible) {
@@ -654,7 +800,7 @@ void PollPresentationMouse() noexcept {
     g_sdlPumpEvents();
     int x = 0;
     int y = 0;
-    g_sdlGetRelativeMouseState(&x, &y);
+    ReadRelativeMouse(&x, &y);
     ++g_mouseStats.presentationPolls;
     if (x == 0 && y == 0) {
         return;
@@ -669,6 +815,9 @@ void PollPresentationMouse() noexcept {
 }
 
 void PollGuiPresentationMouse() noexcept {
+    if (render_thread::LoopActive()) {
+        return;
+    }
     GuiMouseContext context{};
     if (!ReadEligibleGuiMouseContext(context) ||
         g_sdlPumpEvents == nullptr || g_sdlGetRelativeMouseState == nullptr) {
@@ -677,7 +826,7 @@ void PollGuiPresentationMouse() noexcept {
     g_sdlPumpEvents();
     int x = 0;
     int y = 0;
-    g_sdlGetRelativeMouseState(&x, &y);
+    ReadRelativeMouse(&x, &y);
     ++g_mouseStats.presentationPolls;
     if (x == 0 && y == 0) {
         return;
@@ -689,6 +838,43 @@ void PollGuiPresentationMouse() noexcept {
         return;
     }
     g_mouseStats.acquiredCounts += CountMagnitude(acquired);
+}
+
+// Main thread (Phase 3 loop): pumps SDL and moves the relative mouse counts it
+// finds into the raw accumulator, for frames and the next tick to consume.
+void AcquireRawMouse() noexcept {
+    if (g_sdlPumpEvents == nullptr) {
+        return;
+    }
+    g_sdlPumpEvents();
+    if ((!g_mouseOverlayEnabled && !g_guiMouseOverlayEnabled) ||
+        g_sdlGetRelativeMouseState == nullptr) {
+        return;  // the game's own tick reads what SDL accumulated
+    }
+    int x = 0;
+    int y = 0;
+    ReadRelativeMouse(&x, &y);
+    ++g_mouseStats.presentationPolls;
+    if (x != 0 || y != 0) {
+        g_rawMouseX.fetch_add(x, std::memory_order_relaxed);
+        g_rawMouseY.fetch_add(y, std::memory_order_relaxed);
+    }
+}
+
+// Main thread, under the mouse lock: raw counts become pending counts
+// (delivered by this tick), so none is lost or used twice.
+void DrainRawMouse() noexcept {
+    const int x = g_rawMouseX.exchange(0, std::memory_order_relaxed);
+    const int y = g_rawMouseY.exchange(0, std::memory_order_relaxed);
+    if (x == 0 && y == 0) {
+        return;
+    }
+    ++g_mouseStats.nonzeroPolls;
+    if (!mouse::Accumulate(g_pendingMouseCounts, x, y)) {
+        ++g_mouseStats.overflows;
+        return;
+    }
+    g_mouseStats.acquiredCounts += CountMagnitude({x, y});
 }
 
 gui_cursor::FrameResult ApplyGuiMousePreview() noexcept {
@@ -703,7 +889,7 @@ gui_cursor::FrameResult ApplyGuiMousePreview() noexcept {
     }
     ++g_guiCursorOwners[static_cast<std::size_t>(context.kind)];
     return g_guiCursorRuntime.Apply(
-        context.owner, context.kind, context.player, g_pendingMouseCounts,
+        context.owner, context.kind, context.player, UnshownMouseCounts(),
         context.sensitivity, width, height);
 }
 
@@ -748,9 +934,9 @@ bool ApplyMousePreview(const clock::Sample& phase,
     float width = 0.0F;
     float height = 0.0F;
     mouse::AngularDelta pending{};
-    if (ReadEligibleMouseContext(context) != MouseEligibility::eligible ||
+    if (ReadShownMouseContext(context) != MouseEligibility::eligible ||
         !ReadMouseScreenSize(width, height) ||
-        !mouse::NormalLookAngles(g_pendingMouseCounts, context.sensitivity,
+        !mouse::NormalLookAngles(UnshownMouseCounts(), context.sensitivity,
                                  context.lookSpeed, width, height,
                                  context.invertY,
                                  g_mouseAxisCorrectionEnabled, pending)) {
@@ -1265,6 +1451,32 @@ void Report(const ULONGLONG now, const ULONGLONG elapsed) {
                    g_overheadStats.sceneRender, g_overheadStats.frames);
         logger::Write(callSummary.str());
     }
+    if (g_renderThreadInstalled) {
+        logger::Write(render_thread::ReportLine() + query_watch::ReportPart());
+    }
+    if (raw_mouse::Installed()) {
+        logger::Write(raw_mouse::ReportLine());
+    }
+    if (g_concurrent) {
+        const ConcurrentStats& stats = g_concurrentStats;
+        std::wostringstream line;
+        line << std::fixed << std::setprecision(2) << L"Ticks beside frames: " << stats.beside
+             << L" (with the world lock " << stats.locked << L"), handed over=" << stats.handedOver
+             << L" (published by the main thread " << stats.forced << L"), ready after due ms mean="
+             << (stats.handedOver != 0 ? stats.latenessSum / static_cast<double>(stats.handedOver)
+                                       : 0.0)
+             << L" max=" << stats.latenessMax << L", frames shown late by ms="
+             << g_presentDelayMs.load(std::memory_order_relaxed) << L", frames waiting for a tick="
+             << stats.lateFrames << L" of " << stats.frames << L", lock taken for: load="
+             << stats.conflicts[0] << L" unload=" << stats.conflicts[1] << L" draw-scene="
+             << stats.conflicts[2] << L" container=" << stats.conflicts[3] << L" timer="
+             << stats.conflicts[4];
+        logger::Write(line.str());
+        g_concurrentStats = {};
+    }
+    if (render_state::Enabled()) {
+        logger::Write(render_state::ReportLine());
+    }
     g_overheadStats = {};
     g_updateStepSum = 0.0;
     g_renderFrameTimeSum = 0.0;
@@ -1361,11 +1573,37 @@ void __fastcall GameRunDetour(void* self, void*) {
         *limitFps = false;
         logger::Write(L"Render unlock active: cGame::mbLimitFPS forced false for this run.");
     }
+    g_game = self;
+    session::OnGameRunBegin(self);
+    render_thread::OnGameRunBegin(self);
     g_gameRun(self);
+    if (raw_mouse::Installed()) {
+        logger::Write(L"At the end of the run. " + raw_mouse::ReportLine());
+    }
+    render_thread::OnGameRunEnd();
+    session::OnGameRunEnd();
+    frame_capture::Stop();
+    frame_trace::Stop();
     *limitFps = original;
 }
 
+// Main thread: the rest of the tick runs with the world lock.
+void EscalateWorld(const render_state::Conflict conflict) noexcept {
+    if (!g_concurrent || !render_thread::OnMainThread() || !render_thread::LoopActive() ||
+        (render_thread::MainHoldsWorld() &&
+         (!g_tickBeside || g_publishNow || conflict == render_state::Conflict::load))) {
+        return;
+    }
+    // A load only must not overlap a frame; frames may go on with the state
+    // they have once it is done. Everything else changes what that refers to.
+    g_publishNow = g_publishNow || conflict != render_state::Conflict::load;
+    ++g_concurrentStats.conflicts[static_cast<std::size_t>(conflict)];
+    render_thread::MainAcquireWorld();
+}
+
 void __fastcall LogicTimerResetDetour(void* self, void*) {
+    EscalateWorld(render_state::Conflict::timer);
+    g_commitOutstanding = false;
     g_logicTimerReset(self);
     g_logicTimer = self;
     g_tickSerial = 0;
@@ -1384,6 +1622,7 @@ void __fastcall LogicTimerResetDetour(void* self, void*) {
     g_lastMotionBlurWallTime = 0.0;
     g_pendingMouseCounts = {};
     g_deliveredMouseCounts = {};
+    g_inFlightMouseCounts = {};
     g_deliveryAwaitingButtonHandler = false;
     g_deliveryCandidate = {};
     g_deliveryCandidateReady = false;
@@ -1393,23 +1632,18 @@ void __fastcall LogicTimerResetDetour(void* self, void*) {
     g_phaseStats.lastResetReason = clock::ResetReason::explicitDiscontinuity;
 }
 
-void __fastcall UpdaterUpdateDetour(void* self, void*, const float step) {
-    g_drawPhaseReady = false;
-    g_counters.fixedUpdates.fetch_add(1, std::memory_order_relaxed);
-    g_updateStepSum += step;
-    ++g_updateStepSamples;
-    Record(EventKind::FixedUpdate);
-    g_insideUpdaterUpdate = true;
-    const std::int64_t updateBegin = OverheadNow();
-    g_updaterUpdate(self, step);
-    const std::int64_t updateEnd = OverheadNow();
-    if (updateBegin != 0 && updateEnd != 0) {
-        g_overheadStats.fixedUpdate.Add(updateEnd - updateBegin);
-        ++g_overheadStats.fixedUpdates;
+// What frames know of the last finished tick: the clock's pair, the histories
+// they interpolate, the mouse. Runs on the main thread at the end of the tick
+// or, in a tick beside frames, while the tick is published.
+void CommitTick() noexcept {
+    if (!g_commitOutstanding) {
+        return;
     }
-    g_insideUpdaterUpdate = false;
+    g_commitOutstanding = false;
+    g_shownTickSerial = g_tickSerial;
+    g_shownSessionTick = session::CurrentTick();
     const clock::PublishResult published =
-        g_presentationClock.Publish(++g_tickSerial, WallTimeSeconds());
+        g_presentationClock.Publish(g_tickSerial, WallTimeSeconds());
     if (g_cameraInterpolationEnabled) {
         const camera::FrameResult captured = g_cameraRuntime.CaptureCompletedTick(
             g_tickSerial, g_presentationClock.Generation());
@@ -1447,9 +1681,203 @@ void __fastcall UpdaterUpdateDetour(void* self, void*, const float step) {
         g_phaseStats.lastResetReason = published.resetReason;
         g_hasLastPhase = false;
     }
+    if (g_concurrent) {
+        g_shownMouseEligibility = ReadEligibleMouseContext(g_shownMouse);
+        AcquireSRWLockExclusive(&g_mouseLock);
+        g_inFlightMouseCounts = {};
+        ReleaseSRWLockExclusive(&g_mouseLock);
+    }
+}
+
+// Frames show the last finished tick from now on: on the main thread while
+// it holds the world (or draws itself), or on the render thread for a tick
+// handed over.
+void PublishTick() noexcept {
+    render_state::PublishRenderList();
+    if (g_concurrent) {
+        constexpr std::ptrdiff_t kSceneCamera = 0x64;
+        void* camera = nullptr;
+        (void)memory::TryReadAt(g_loopScene, kSceneCamera, camera);
+        render_state::PublishCamera(camera);
+    }
+    CommitTick();
+}
+
+void SetShownTime(const double dueMs, const double stepMs) noexcept {
+    g_shownDueMs = dueMs;
+    g_shownStepMs = stepMs;
+}
+
+// Main thread: the last tick was due a step before the timer's next one.
+void ShowTimerTime() noexcept {
+    double next = 0.0;
+    double step = 0.0;
+    if (ReadLogicTimer(next, step)) {
+        SetShownTime(next - step, step);
+    }
+}
+
+// Main thread, while no frame draws: publishes a tick handed over that no
+// frame has shown yet. False when there is none.
+bool PublishHandedOver() noexcept {
+    if (!g_tickReady.load(std::memory_order_acquire)) {
+        return false;
+    }
+    PublishTick();
+    SetShownTime(g_readyDueMs, g_readyStepMs);
+    g_tickReady.store(false, std::memory_order_release);
+    return true;
+}
+
+// Render thread, under the world lock, before a frame: the next state, once
+// the shown time has come to the end of the pair frames show now.
+void TakeHandedOverTick() noexcept {
+    if (!g_tickReady.load(std::memory_order_acquire)) {
+        return;
+    }
+    const double now = FineNowMs() - g_presentDelayMs.load(std::memory_order_relaxed);
+    if (now < g_readyDueMs && g_readyDueMs - now < g_readyStepMs) {
+        return;
+    }
+    render_thread::WaitWorldFence();  // placed before the tick was ready
+    (void)PublishHandedOver();
+}
+
+// Main thread, before a tick: everything older is published, and the world is
+// the main thread's unless the tick can run beside the frames.
+void BeginTickWorld() noexcept {
+    g_tickBeside = false;
+    g_publishNow = false;
+    g_handOver = false;
+    if (!render_thread::LoopActive()) {
+        (void)PublishHandedOver();
+        CommitTick();
+        return;
+    }
+    bool mayRunBeside = g_concurrent && !render_thread::MainHoldsWorld();
+    if (g_tickReady.load(std::memory_order_acquire)) {
+        render_thread::MainAcquireWorld();
+        g_concurrentStats.forced += PublishHandedOver() ? 1U : 0U;
+    } else if (g_commitOutstanding) {
+        // A second tick in a row: no list shows the first one.
+        render_thread::MainAcquireWorld();
+        CommitTick();
+        mayRunBeside = false;
+    }
+    if (mayRunBeside && render_state::FramesUseCopiesOnly()) {
+        render_state::FlushDeferredDeletes();
+        render_thread::MainReleaseWorld();
+        g_publishNow = false;  // what the deletions asked for is over
+        g_tickBeside = true;
+        ++g_concurrentStats.beside;
+    } else {
+        render_thread::MainAcquireWorld();
+        ++g_concurrentStats.locked;
+    }
+}
+
+void __fastcall UpdaterUpdateDetour(void* self, void*, const float step) {
+    g_loopUpdater = self;
+    g_drawPhaseReady = false;
+    g_counters.fixedUpdates.fetch_add(1, std::memory_order_relaxed);
+    g_updateStepSum += step;
+    ++g_updateStepSamples;
+    Record(EventKind::FixedUpdate);
+    BeginTickWorld();
+    render_state::SetDeferredDeletesActive(render_thread::LoopActive());
+    session::OnTickBegin(g_buttonHandler);
+    render_thread::StressMove();
+    frame_trace::Begin(frame_trace::Part::tick);
+    g_insideUpdaterUpdate = true;
+    const std::int64_t updateBegin = OverheadNow();
+    g_updaterUpdate(self, step);
+    const std::int64_t updateEnd = OverheadNow();
+    session::OnTickEnd();
+    frame_trace::End(frame_trace::Part::tick);
+    frame_trace::NoteTick();
+    if (updateBegin != 0 && updateEnd != 0) {
+        g_overheadStats.fixedUpdate.Add(updateEnd - updateBegin);
+        ++g_overheadStats.fixedUpdates;
+    }
+    g_insideUpdaterUpdate = false;
+    ++g_tickSerial;
+    g_commitOutstanding = true;
+    if (!g_tickBeside || g_publishNow || !render_thread::LoopActive()) {
+        CommitTick();
+    }
+}
+
+void UpdaterOnDrawBody(void* self);
+
+// Main thread, right after the render list (Phase 5), where the game calls
+// it: OnDraw for the frames until the next list, when the game is in play.
+bool BuildGuiQueue(void* updater) noexcept {
+    if (!render_state::GuiEnabled()) {
+        return false;
+    }
+    constexpr std::size_t kPlayerPointer = 0x2F4;
+    render_state::GuiCursor cursor{};
+    cursor.x = ReadObject<float>(CurrentPlayer(), kPlayerPointer);
+    cursor.y = ReadObject<float>(CurrentPlayer(), kPlayerPointer + sizeof(float));
+    GuiMouseContext context{};
+    if (ReadEligibleGuiMouseContext(context)) {
+        cursor.mouse = true;
+        cursor.sensitivity = context.sensitivity;
+    }
+    return render_state::BuildGui(
+        updater,
+        [](void* self) {
+            g_counters.onDraws.fetch_add(1, std::memory_order_relaxed);
+            Record(EventKind::OnDraw);
+            frame_trace::Begin(frame_trace::Part::onDraw);
+            g_updaterOnDraw(self);
+            frame_trace::End(frame_trace::Part::onDraw);
+        },
+        cursor);
+}
+
+// Frame thread: the pointer's way from where the tick queued it to where this
+// frame shows it (mouse counts not yet delivered, or between two ticks).
+void PresentGuiPointer(const clock::Sample& phase) noexcept {
+    const render_state::GuiCursor* const cursor = render_state::FrontGuiCursor();
+    if (cursor == nullptr) {
+        return;
+    }
+    float x = cursor->x;
+    float y = cursor->y;
+    if (cursor->mouse && g_guiMouseOverlayEnabled) {
+        PollGuiPresentationMouse();
+        float width = 0.0F;
+        float height = 0.0F;
+        mouse::CursorDelta delta{};
+        if (ReadMouseScreenSize(width, height) &&
+            mouse::GuiCursorDelta(UnshownMouseCounts(), cursor->sensitivity, width, height,
+                                  delta)) {
+            x = std::clamp(x + delta.x, 0.0F, 800.0F);
+            y = std::clamp(y + delta.y, 0.0F, 600.0F);
+        }
+    } else if (g_interactionCursorInterpolationEnabled) {
+        interaction_cursor::Position presented{};
+        if (g_interactionCursorRuntime.Present(phase, {x, y}, presented)) {
+            x = presented.x;
+            y = presented.y;
+        }
+    }
+    render_state::SetGuiPointerShift(x - cursor->x, y - cursor->y);
 }
 
 void __fastcall UpdaterOnDrawDetour(void* self, void*) {
+    g_loopUpdater = self;
+    if (render_thread::LoopActive()) {
+        return;  // the render thread runs OnDraw for each of its frames
+    }
+    if (render_state::FrontGuiCursor() != nullptr) {
+        return;  // in play: queued with the render list, drawn from copies
+    }
+    UpdaterOnDrawBody(self);
+}
+
+void UpdaterOnDrawBody(void* self) {
     g_counters.onDraws.fetch_add(1, std::memory_order_relaxed);
     Record(EventKind::OnDraw);
     bool cursorApplied = false;
@@ -1469,7 +1897,9 @@ void __fastcall UpdaterOnDrawDetour(void* self, void*) {
         ++g_guiCursorResults[static_cast<std::size_t>(result)];
         guiCursorApplied = result == gui_cursor::FrameResult::applied;
     }
+    frame_trace::Begin(frame_trace::Part::onDraw);
     g_updaterOnDraw(self);
+    frame_trace::End(frame_trace::Part::onDraw);
     if (guiCursorApplied) {
         const gui_cursor::FrameResult restored = g_guiCursorRuntime.Restore();
         ++g_guiCursorResults[static_cast<std::size_t>(restored)];
@@ -1564,7 +1994,10 @@ void __fastcall ButtonHandlerUpdateDetour(void* self, void*,
 
 void __fastcall PlayerAddYawDetour(void* self, void*, const float amount) {
     float corrected = amount;
-    if (g_mouseAxisCorrectionArmed) {
+    // A swing may start in this same update: then the hammer reads the
+    // movement, and gets it unchanged.
+    if (g_mouseAxisCorrectionArmed &&
+        melee_look::Read(self) != melee_look::Look::swinging) {
         const double scaled = static_cast<double>(amount) *
                               static_cast<double>(g_mouseYawScale);
         if (std::isfinite(scaled) &&
@@ -1581,7 +2014,10 @@ void __fastcall PlayerAddYawDetour(void* self, void*, const float amount) {
 }
 
 void __fastcall SceneUpdateRenderListDetour(void* self, void*,
-                                            const float frameTime) {
+                                            float frameTime) {
+    if (render_thread::LoopActive()) {
+        frameTime = g_lastRenderFrameTime;  // the main loop runs once per tick
+    }
     g_counters.renderLists.fetch_add(1, std::memory_order_relaxed);
     Record(EventKind::RenderList);
     if (g_worldRootInterpolationEnabled || g_handsRootInterpolationEnabled) {
@@ -1595,7 +2031,14 @@ void __fastcall SceneUpdateRenderListDetour(void* self, void*,
         g_particleRuntime.BeginCollection();
     }
     const std::int64_t renderListBegin = OverheadNow();
-    g_sceneUpdateRenderList(self, frameTime);
+    frame_trace::Begin(frame_trace::Part::renderList);
+    render_state::SetGameInit(ReadObject<void*>(g_buttonHandler, 0x2C));
+    render_state::BeginRenderList(g_tickSerial);
+    if (!render_state::UpdateRenderList(self, frameTime)) {
+        g_sceneUpdateRenderList(self, frameTime);
+    }
+    render_state::FinishRenderList();
+    frame_trace::End(frame_trace::Part::renderList);
     const std::int64_t renderListEnd = OverheadNow();
     if (renderListBegin != 0 && renderListEnd != 0) {
         g_overheadStats.renderList.Add(renderListEnd - renderListBegin);
@@ -1610,14 +2053,186 @@ void __fastcall SceneUpdateRenderListDetour(void* self, void*,
     if (g_worldRootInterpolationEnabled || g_handsRootInterpolationEnabled) {
         g_meshCache.EndCollection();
     }
+    (void)BuildGuiQueue(g_loopUpdater);
+    g_loopScene = self;
+    if (g_tickBeside && g_commitOutstanding && render_thread::LoopActive() &&
+        !g_publishNow && ReadLogicTimer(g_readyDueMs, g_readyStepMs)) {
+        g_readyDueMs -= g_readyStepMs;
+        g_handOver = true;  // from cScene::Render's detour, where the thread idles
+        return;
+    }
+    if (g_tickBeside) {
+        EscalateWorld(render_state::Conflict::timer);
+    }
+    PublishTick();
+    if (g_concurrent) {
+        ShowTimerTime();
+    }
+    render_state::FlushDeferredDeletes();
 }
+
+void SceneRenderBody(void* self, void* updater, float frameTime);
+
+struct SceneRenderArgs {
+    void* self;
+    void* updater;
+    float frameTime;
+};
+
+void SceneRenderOnRenderThread(void* context) {
+    const auto* args = static_cast<const SceneRenderArgs*>(context);
+    SceneRenderBody(args->self, args->updater, args->frameTime);
+}
+
+// Main thread with the loop on: leave the world to the render thread until the
+// next tick is due (cLogicTimer +0x00, the next due time in SDL milliseconds;
+// WantUpdate runs a tick once SDL_GetTicks passes it), pumping input.
+void WaitForNextTick() noexcept {
+    if (g_handOver) {
+        g_handOver = false;
+        const double lateness = FineNowMs() - g_readyDueMs;
+        g_presentDelayMs.store(static_cast<float>(g_delayControl.Note(lateness)),
+                               std::memory_order_relaxed);
+        ++g_concurrentStats.handedOver;
+        g_concurrentStats.latenessSum += lateness;
+        g_concurrentStats.latenessMax = (std::max)(g_concurrentStats.latenessMax, lateness);
+        render_thread::PlaceWorldFence();
+        g_tickReady.store(true, std::memory_order_release);
+    }
+    render_thread::MainReleaseWorld();
+    for (;;) {
+        if (g_concurrent && !g_tickReady.load(std::memory_order_acquire)) {
+            // Frames no longer draw what the last tick deleted. Deleting may
+            // have asked for the world (a resource nobody uses any more).
+            render_state::FlushDeferredDeletes();
+            render_thread::MainReleaseWorld();
+        }
+        std::uint8_t done = 0;
+        double due = 0.0;
+        if ((memory::TryReadAt(g_game, 0x00, done) && done != 0) || g_logicTimer == nullptr ||
+            g_sdlGetTicks == nullptr || !render_thread::LoopActive()) {
+            break;
+        }
+        std::memcpy(&due, g_logicTimer, sizeof(due));
+        const double now = static_cast<double>(g_sdlGetTicks());
+        if (now > due) {
+            break;
+        }
+        AcquireRawMouse();
+        const DWORD timeout = due - now >= 1.0 ? 1 : 0;
+        MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    AcquireRawMouse();
+}
+
+void RenderLoopFrame();
+void RenderLoopPresent();
 
 void __fastcall SceneRenderDetour(void* self, void*, void* updater,
                                   const float frameTime) {
-    const bool refreshMeshCaches =
-        g_worldRootInterpolationEnabled || g_handsRootInterpolationEnabled;
-    const bool poseEnabled = PoseInterpolationEnabled();
-    const bool entityRootEnabled = g_worldPoseInterpolationEnabled;
+    g_loopScene = self;
+    g_loopUpdater = updater;
+    if (render_thread::LoopActive()) {
+        WaitForNextTick();
+        return;
+    }
+    if (g_handOver) {  // the loop stopped in between: nobody to hand over to
+        g_handOver = false;
+        PublishTick();
+        SetShownTime(g_readyDueMs, g_readyStepMs);
+        render_state::FlushDeferredDeletes();
+    }
+    render_thread::BeforeSceneRender();
+    if (render_thread::Active() && render_thread::LoopConfigured() &&
+        g_loopRenderer != nullptr) {
+        render_thread::SetFrameFunction(&RenderLoopFrame, &RenderLoopPresent);
+        render_thread::SetLoopStoppedCallback([] {
+            (void)PublishHandedOver();
+            render_state::SetDeferredDeletesActive(false);
+        });
+        render_thread::MainAcquireWorld();
+        if (render_thread::StartLoop()) {
+            logger::Write(L"Render thread: frame loop started (Phase 3).");
+            WaitForNextTick();
+            return;
+        }
+        render_thread::MainReleaseWorld();
+    }
+    frame_trace::Begin(frame_trace::Part::scene);
+    SceneRenderArgs args{self, updater, frameTime};
+    bool handedOver = false;
+    if (render_thread::Active()) {
+        if (g_mouseOverlayEnabled) {
+            PollPresentationMouse();
+            g_presentationMousePolled = true;
+        }
+        handedOver = render_thread::RunOnRenderThread(&SceneRenderOnRenderThread, &args);
+    }
+    if (!handedOver) {
+        render_thread::EnterInlineRenderCall();
+        SceneRenderBody(self, updater, frameTime);
+        render_thread::LeaveInlineRenderCall();
+    }
+    g_presentationMousePolled = false;
+    frame_trace::End(frame_trace::Part::scene);
+}
+
+void __fastcall FetchOcclusionQueriesDetour(void* self, void*) {
+    g_loopRenderer = self;
+    if (render_thread::LoopActive()) {
+        return;  // the render thread fetches after each of its frames
+    }
+    struct Args {
+        void* self;
+    } args{self};
+    if (render_thread::RunOnRenderThread(
+            [](void* context) {
+                g_fetchOcclusionQueries(static_cast<Args*>(context)->self, nullptr);
+            },
+            &args)) {
+        return;
+    }
+    render_thread::EnterInlineRenderCall();
+    g_fetchOcclusionQueries(self, nullptr);
+    render_thread::LeaveInlineRenderCall();
+}
+
+// Render thread, under the world lock: one frame as cGame::Run draws it.
+void RenderLoopFrame() {
+    TakeHandedOverTick();
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    float frameTime = g_lastRenderFrameTime;
+    if (g_lastLoopFrame != 0 && g_qpcFrequency > 0) {
+        frameTime = static_cast<float>(static_cast<double>(counter.QuadPart - g_lastLoopFrame) /
+                                       static_cast<double>(g_qpcFrequency));
+        frameTime = (std::min)((std::max)(frameTime, 0.0F), 0.25F);
+    }
+    g_lastLoopFrame = counter.QuadPart;
+    g_lastRenderFrameTime = frameTime;
+    if (render_state::FrontGuiCursor() == nullptr) {
+        UpdaterOnDrawBody(g_loopUpdater);
+    }
+    frame_trace::Begin(frame_trace::Part::scene);
+    SceneRenderBody(g_loopScene, g_loopUpdater, frameTime);
+    frame_trace::End(frame_trace::Part::scene);
+    // The query objects belong to the list just drawn, so they are read under
+    // the lock: before the swap, which needs nothing of the world.
+    g_fetchOcclusionQueries(g_loopRenderer, nullptr);
+}
+
+void RenderLoopPresent() { render_thread::SwapOnThisThread(); }
+
+void SceneRenderBody(void* self, void* updater, const float frameTime) {
+    // With the matrix arena (render-thread plan, Phase 4) the render list reads
+    // copies, so the 1.x appliers that write live objects (world, entity and
+    // hands roots, mesh caches) stand down; the arena interpolates instead.
+    const bool arena = render_state::Enabled();
+    const bool worldRoot = g_worldRootInterpolationEnabled && !arena;
+    const bool handsRoot = g_handsRootInterpolationEnabled && !arena;
+    const bool refreshMeshCaches = worldRoot || handsRoot;
+    const bool poseEnabled = PoseInterpolationEnabled() && !render_state::SkinningEnabled();
+    const bool entityRootEnabled = g_worldPoseInterpolationEnabled && !arena;
     g_counters.sceneRenders.fetch_add(1, std::memory_order_relaxed);
     g_renderFrameTimeSum += frameTime;
     if (g_renderFrameTimeSamples == 0) {
@@ -1638,9 +2253,19 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
     } else {
         phase = EvaluatePresentationPhase(timerPhaseValid);
     }
+    // A capture frame shows the last completed session tick exactly.
+    if (frame_capture::BeginFrame(g_shownSessionTick) &&
+        phase.kind == clock::SampleKind::interpolated) {
+        phase.alpha = 1.0;
+    }
     if (!timerPhaseValid) {
         ++g_phaseStats.invalidTimer;
     }
+    render_state::BeginFrame(phase);
+    frame_trace::NoteShownTime(
+        phase.kind == clock::SampleKind::interpolated
+            ? phase.targetTimeSeconds
+            : std::numeric_limits<double>::quiet_NaN());
     if (phase.kind == clock::SampleKind::interpolated) {
         if (g_phaseStats.interpolated == 0) {
             g_phaseStats.alphaMin = phase.alpha;
@@ -1676,18 +2301,30 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
     bool cameraApplied = false;
     transform::Matrix mouseHandsCorrection = transform::Identity();
     bool mouseHandsCorrectionReady = false;
+    // Phase 4: the frame draws with a render-owned copy of the camera, and the
+    // camera runtime writes the interpolated pose into it, not the live one.
+    void* cameraProxy = nullptr;
+    if (render_state::CameraProxyEnabled()) {
+        void* liveCamera = nullptr;
+        if (memory::TryReadAt(self, 0x64, liveCamera)) {
+            cameraProxy = render_state::RefreshCameraProxy(liveCamera);
+        }
+    }
+    g_cameraRuntime.SetWriteTarget(cameraProxy);
     if (g_cameraInterpolationEnabled) {
         const camera::FrameResult result =
-            g_cameraRuntime.Apply(self, g_tickSerial, phase);
+            g_cameraRuntime.Apply(self, g_shownTickSerial, phase);
         ++g_cameraResults[static_cast<std::size_t>(result)];
         cameraApplied = result == camera::FrameResult::applied;
     }
     if (g_mouseOverlayEnabled && cameraApplied) {
-        PollPresentationMouse();
+        if (!g_presentationMousePolled) {
+            PollPresentationMouse();
+        }
         mouseHandsCorrectionReady =
             ApplyMousePreview(phase, mouseHandsCorrection);
     }
-    if (g_worldRootInterpolationEnabled) {
+    if (worldRoot) {
         const std::int64_t begin = OverheadNow();
         AddWorldBatch(g_worldRuntime.BeginRender(phase));
         worldTicks += OverheadNow() - begin;
@@ -1695,7 +2332,7 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
     if (entityRootEnabled) {
         AddEntityRootBatch(g_entityRootRuntime.BeginRender(phase));
     }
-    if (g_handsRootInterpolationEnabled) {
+    if (handsRoot) {
         if (!g_handsRuntime.SetPresentationCorrection(
                 mouseHandsCorrectionReady ? &mouseHandsCorrection : nullptr)) {
             ++g_mouseStats.handsCorrectionFailed;
@@ -1713,7 +2350,24 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
         AddMeshRefresh(g_meshCache.Refresh());
         meshCacheTicks += OverheadNow() - begin;
     }
-    if (g_particleInterpolationEnabled) {
+    if (arena && mouseHandsCorrectionReady && g_handsRootInterpolationEnabled) {
+        render_state::CorrectHands(mouseHandsCorrection);
+        ++g_mouseStats.handsCorrectionApplied;
+    }
+    if (render_state::SkinningEnabled()) {
+        const std::int64_t begin = OverheadNow();
+        render_state::PresentSkinning(cameraProxy, phase, frameTime,
+                                      {g_handsPoseInterpolationEnabled,
+                                       g_worldPoseInterpolationEnabled,
+                                       g_ragdollPoseInterpolationEnabled});
+        poseTicks += OverheadNow() - begin;
+    }
+    if (render_state::EffectsEnabled()) {
+        const std::int64_t begin = OverheadNow();
+        render_state::PresentEffects(cameraProxy, phase, frameTime,
+                                     g_particleInterpolationEnabled);
+        particleTicks += OverheadNow() - begin;
+    } else if (g_particleInterpolationEnabled) {
         const std::int64_t begin = OverheadNow();
         const particle::BatchResult particles =
             g_particleRuntime.Present(phase);
@@ -1731,9 +2385,14 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
         AddPoseBatch(g_poseRuntime.BeginRender(phase));
         poseTicks += OverheadNow() - begin;
     }
+    PresentGuiPointer(phase);
     Record(EventKind::SceneRender);
     const std::int64_t prepareEnd = OverheadNow();
-    g_sceneRender(self, updater, frameTime);
+    if (cameraProxy == nullptr ||
+        !render_state::RenderScene(self, updater, frameTime, cameraProxy)) {
+        render_state::QueueGuiForGame();
+        g_sceneRender(self, updater, frameTime);
+    }
     const std::int64_t finishBegin = OverheadNow();
     if (poseEnabled) {
         const pose::BatchResult ended = g_poseRuntime.EndRender();
@@ -1748,7 +2407,7 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
                 L"interpolation has been disabled for the rest of this process.");
         }
     }
-    if (g_handsRootInterpolationEnabled) {
+    if (handsRoot) {
         const hands::BatchResult ended = g_handsRuntime.EndRender();
         AddHandsBatch(ended);
         if (ended.restoreFailed != 0) {
@@ -1769,7 +2428,7 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
                 L"interpolation has been disabled for the rest of this process.");
         }
     }
-    if (g_worldRootInterpolationEnabled) {
+    if (worldRoot) {
         const std::int64_t begin = OverheadNow();
         const world::BatchResult ended = g_worldRuntime.EndRender();
         worldTicks += OverheadNow() - begin;
@@ -1810,12 +2469,20 @@ void __fastcall SceneRenderDetour(void* self, void*, void* updater,
         g_overheadStats.sceneRender.Add(finishBegin - prepareEnd);
         ++g_overheadStats.frames;
     }
+    render_state::EndFrame();
 }
 
 void __cdecl SdlGlSwapBuffersDetour() {
     g_counters.swaps.fetch_add(1, std::memory_order_relaxed);
     Record(EventKind::Swap);
+    session::WaitFrameCap();
+    frame_trace::Begin(frame_trace::Part::swap);
+    frame_capture::BeforeSwap();
     g_sdlGlSwapBuffers();
+    frame_capture::AfterSwap();
+    frame_trace::End(frame_trace::Part::swap);
+    frame_trace::NoteSession(g_shownSessionTick, session::Markers());
+    frame_trace::EndFrame();
     LARGE_INTEGER counter{};
     if (g_qpcFrequency > 0 && QueryPerformanceCounter(&counter)) {
         g_swapCadence.RecordQpc(counter.QuadPart, g_qpcFrequency);
@@ -1878,6 +2545,9 @@ void __fastcall PlayerHandsUpdateDetour(void* self, void*, const float step) {
 void __fastcall EntitySetMatrixDetour(void* self, void*,
                                       const transform::Matrix& matrix) {
     g_entitySetMatrix(self, matrix);
+    if (g_insidePlayerHandsUpdate && render_state::Enabled()) {
+        render_state::MarkHandsEntity(self, g_tickSerial + 1U);
+    }
     if (g_handsPoseInterpolationEnabled && g_insidePlayerHandsUpdate) {
         g_poseRuntime.MarkHandsMesh(self, g_tickSerial + 1U);
     }
@@ -1947,7 +2617,19 @@ transform::Matrix* __fastcall MeshGetModelMatrixDetour(void* self, void*,
 void __fastcall MeshUpdateGraphicsDetour(void* self, void*, void* camera,
                                          const float frameTime,
                                          void* renderList) {
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            wchar_t text[128];
+            swprintf_s(text, L"Census: MeshUpdateGraphics called from 0x%08X", static_cast<unsigned>(
+                reinterpret_cast<std::uintptr_t>(_ReturnAddress())));
+            logger::Write(text);
+        }
+    }
+    const std::int64_t begin = frame_trace::Now();
     g_meshUpdateGraphics(self, camera, frameTime, renderList);
+    frame_trace::AddTicks(frame_trace::Part::renderListGraphics, frame_trace::Now() - begin);
     switch (g_poseRuntime.ObserveMesh(self)) {
     case pose::ObserveMeshResult::captured:
         ++g_poseCaptured;
@@ -1973,7 +2655,22 @@ void __fastcall MeshUpdateGraphicsDetour(void* self, void*, void* camera,
 void __fastcall SubMeshUpdateGraphicsDetour(void* self, void*, void* camera,
                                             const float frameTime,
                                             void* renderList) {
+    if (render_state::CaptureSkinned(self)) {
+        return;  // frames skin it, from the copy made here
+    }
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            wchar_t text[128];
+            swprintf_s(text, L"Census: SubMeshUpdateGraphics called from 0x%08X", static_cast<unsigned>(
+                reinterpret_cast<std::uintptr_t>(_ReturnAddress())));
+            logger::Write(text);
+        }
+    }
+    const std::int64_t begin = frame_trace::Now();
     g_subMeshUpdateGraphics(self, camera, frameTime, renderList);
+    frame_trace::AddTicks(frame_trace::Part::renderListGraphics, frame_trace::Now() - begin);
     switch (g_poseRuntime.ObserveSubMesh(self, camera, frameTime,
                                         renderList)) {
     case pose::ObserveSubMeshResult::added:
@@ -1996,7 +2693,22 @@ void __fastcall SubMeshUpdateGraphicsDetour(void* self, void*, void* camera,
 void __fastcall ParticleUpdateGraphicsDetour(void* self, void*, void* camera,
                                              const float frameTime,
                                              void* renderList) {
+    if (render_state::EffectsEnabled()) {
+        return;  // frames build the vertices, from the copy made with the list
+    }
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            wchar_t text[128];
+            swprintf_s(text, L"Census: ParticleUpdateGraphics called from 0x%08X", static_cast<unsigned>(
+                reinterpret_cast<std::uintptr_t>(_ReturnAddress())));
+            logger::Write(text);
+        }
+    }
+    const std::int64_t begin = frame_trace::Now();
     g_particleUpdateGraphics(self, camera, frameTime, renderList);
+    frame_trace::AddTicks(frame_trace::Part::renderListGraphics, frame_trace::Now() - begin);
     if (!g_particleInterpolationEnabled) {
         return;
     }
@@ -2134,6 +2846,10 @@ void __fastcall MotionBlurRenderDetour(void* self, void*) {
 }
 
 int __cdecl SdlPollEventDetour(void* event) {
+    int sessionResult = 0;
+    if (session::PollEvent(event, g_sdlPollEvent, sessionResult)) {
+        return sessionResult;
+    }
     const int result = g_sdlPollEvent(event);
     g_counters.pollEventCalls.fetch_add(1, std::memory_order_relaxed);
     if (result != 0) {
@@ -2142,12 +2858,11 @@ int __cdecl SdlPollEventDetour(void* event) {
     return result;
 }
 
-std::uint8_t __cdecl SdlGetRelativeMouseStateDetour(int* x, int* y) {
-    g_counters.relativeMouseCalls.fetch_add(1, std::memory_order_relaxed);
+std::uint8_t RelativeMouseStateBody(int* x, int* y) {
     int freshX = 0;
     int freshY = 0;
     const std::uint8_t buttons =
-        g_sdlGetRelativeMouseState(&freshX, &freshY);
+        ReadRelativeMouse(&freshX, &freshY);
     if ((!g_mouseOverlayEnabled && !g_guiMouseOverlayEnabled) ||
         !g_insideUpdaterUpdate ||
         !g_insideMouseSdlUpdate) {
@@ -2241,6 +2956,7 @@ std::uint8_t __cdecl SdlGetRelativeMouseStateDetour(int* x, int* y) {
                                   deliveredX, deliveredY)) {
         if (CountMagnitude(g_pendingMouseCounts) != 0) {
             ++g_mouseStats.immediateFallbacks;
+            g_mouseStats.deliveredCounts += CountMagnitude({deliveredX, deliveredY});
         }
         g_pendingMouseCounts = {};
     } else {
@@ -2255,6 +2971,39 @@ std::uint8_t __cdecl SdlGetRelativeMouseStateDetour(int* x, int* y) {
     }
     if (y != nullptr) {
         *y = deliveredY;
+    }
+    return buttons;
+}
+
+std::uint8_t __cdecl SdlGetRelativeMouseStateDetour(int* x, int* y) {
+    g_counters.relativeMouseCalls.fetch_add(1, std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&g_mouseLock);
+    if (render_thread::LoopActive()) {
+        DrainRawMouse();
+    }
+    int outX = 0;
+    int outY = 0;
+    std::uint8_t buttons = 0;
+    if (session::ReplayRelativeMouse(g_sdlGetRelativeMouseState, outX, outY,
+                                     buttons)) {
+        // Playback: the game gets the recorded counts; live movement only
+        // drives the visual preview, never a tick.
+        g_pendingMouseCounts = {};
+        g_deliveredMouseCounts = {};
+        g_deliveryAwaitingButtonHandler = false;
+    } else {
+        buttons = RelativeMouseStateBody(&outX, &outY);
+        if (g_tickBeside && g_insideUpdaterUpdate) {
+            (void)mouse::Accumulate(g_inFlightMouseCounts, outX, outY);
+        }
+        session::RecordRelativeMouse(outX, outY, buttons);
+    }
+    ReleaseSRWLockExclusive(&g_mouseLock);
+    if (x != nullptr) {
+        *x = outX;
+    }
+    if (y != nullptr) {
+        *y = outY;
     }
     return buttons;
 }
@@ -2315,6 +3064,11 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
              const bool mouseAxisCorrectionEnabled,
              const bool interactionCursorInterpolationEnabled,
              const bool guiMouseOverlayEnabled,
+             const bool sessionActive,
+             const bool traceActive,
+             void* const fetchOcclusionQueries,
+             void* const renderListAdd,
+             const bool concurrent, const double presentDelayMs,
              std::wstring& error) noexcept {
     if (g_installed) {
         error = L"Telemetry hooks are already installed";
@@ -2326,6 +3080,15 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
         return false;
     }
 
+    g_renderThreadInstalled = false;
+    g_concurrent = concurrent && render_state::ConfigureConcurrent(true, &EscalateWorld);
+    g_delayControl.Configure(presentDelayMs);
+    g_presentDelayMs.store(static_cast<float>(g_delayControl.DelayMs()), std::memory_order_relaxed);
+    if (concurrent) {
+        logger::Write(g_concurrent
+                          ? L"Ticks run beside the frames in play (Phase 7)."
+                          : L"Ticks beside the frames need the loop and every render-state copy; off.");
+    }
     g_telemetryEnabled = telemetryEnabled;
     g_renderUnlockEnabled = renderUnlockEnabled;
     g_cameraInterpolationEnabled = cameraInterpolationEnabled;
@@ -2340,13 +3103,21 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
     g_mouseOverlayEnabled =
         mouseOverlayEnabled && cameraInterpolationEnabled;
     g_mouseAxisCorrectionEnabled = mouseAxisCorrectionEnabled;
+    if ((g_mouseOverlayEnabled || g_mouseAxisCorrectionEnabled) &&
+        !melee_look::Configure()) {
+        logger::Write(L"Hammer: this game's weapon code differs; the mouse "
+                      L"overlay and axis correction stay off while it is held.");
+    }
     g_interactionCursorInterpolationEnabled =
         interactionCursorInterpolationEnabled;
     g_guiMouseOverlayEnabled = guiMouseOverlayEnabled;
+    g_sessionActive = sessionActive;
+    g_traceActive = traceActive;
     g_cameraRuntime.Configure({mapping.cameraSetPosition, mapping.cameraSetPitch,
                                mapping.cameraSetYaw, mapping.cameraSetRoll});
     bool created = true;
-    if (renderUnlockEnabled) {
+    const bool renderThread = fetchOcclusionQueries != nullptr;
+    if (renderUnlockEnabled || sessionActive || traceActive || renderThread) {
         created = CreateHook(mapping.gameRun, &GameRunDetour, g_gameRun,
                              L"cGame::Run", error);
     }
@@ -2357,7 +3128,8 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
                               particleInterpolationEnabled ||
                               g_mouseOverlayEnabled ||
                               g_interactionCursorInterpolationEnabled ||
-                              g_guiMouseOverlayEnabled;
+                              g_guiMouseOverlayEnabled || sessionActive ||
+                              traceActive || renderThread;
     if (created && timingNeeded) {
         created =
             CreateHook(mapping.logicTimerReset, &LogicTimerResetDetour,
@@ -2369,23 +3141,70 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
     }
     if (created &&
         (telemetryEnabled || g_interactionCursorInterpolationEnabled ||
-         g_guiMouseOverlayEnabled)) {
+         g_guiMouseOverlayEnabled || traceActive || renderThread)) {
         created = CreateHook(mapping.updaterOnDraw, &UpdaterOnDrawDetour,
                              g_updaterOnDraw, L"cUpdater::OnDraw", error);
     }
+    if (created && renderListAdd != nullptr) {
+        created = CreateHook(renderListAdd, &RenderListAddDetour, g_renderListAdd,
+                             L"cRenderList::Add", error) &&
+                  CreateHook(mapping.renderableGetInvModelMatrix,
+                             render_state::InvModelMatrixDetour(),
+                             g_invModelMatrixTrampoline,
+                             L"iRenderable::GetInvModelMatrix", error);
+        if (created) {
+            render_state::SetInvModelMatrixOriginal(g_invModelMatrixTrampoline);
+        }
+        if (created && render_state::LightsEnabled()) {
+            for (const render_state::Hook& hook : render_state::LightHooks()) {
+                created = created &&
+                          CreateHook(hook.target, hook.detour, *hook.original, hook.name, error);
+            }
+        }
+        if (created && render_state::EffectsEnabled()) {
+            const render_state::Hook hook = render_state::EffectHook();
+            created = CreateHook(hook.target, hook.detour, *hook.original, hook.name, error);
+        }
+        if (created && g_concurrent) {
+            for (const render_state::Hook& hook : render_state::ConcurrentHooks()) {
+                created = created &&
+                          CreateHook(hook.target, hook.detour, *hook.original, hook.name, error);
+            }
+        }
+        if (created && render_state::GuiEnabled()) {
+            for (const render_state::Hook& hook : render_state::GuiHooks()) {
+                created = created &&
+                          CreateHook(hook.target, hook.detour, *hook.original, hook.name, error);
+            }
+        }
+    }
+    if (created && renderThread) {
+        created = CreateHook(fetchOcclusionQueries, &FetchOcclusionQueriesDetour,
+                             g_fetchOcclusionQueries,
+                             L"cRenderer3D::FetchOcclusionQueries", error);
+        if (created) {
+            const query_watch::Hook hook = query_watch::FetchHook();
+            created = CreateHook(hook.target, hook.detour, *hook.original,
+                                 L"cOcclusionQueryOGL::FetchResults", error);
+        }
+        g_renderThreadInstalled = created;
+    }
     if (created && telemetryEnabled) {
-        created =
-            CreateHook(mapping.updaterOnPostBufferSwap,
-                       &UpdaterOnPostBufferSwapDetour,
-                       g_updaterOnPostBufferSwap,
-                       L"cUpdater::OnPostBufferSwap", error) &&
-            CreateHook(mapping.sdlGlSwapBuffers, &SdlGlSwapBuffersDetour,
-                       g_sdlGlSwapBuffers, L"SDL_GL_SwapBuffers", error) &&
-            CreateHook(mapping.sdlPollEvent, &SdlPollEventDetour,
-                       g_sdlPollEvent, L"SDL_PollEvent", error);
+        created = CreateHook(mapping.updaterOnPostBufferSwap,
+                             &UpdaterOnPostBufferSwapDetour,
+                             g_updaterOnPostBufferSwap,
+                             L"cUpdater::OnPostBufferSwap", error);
+    }
+    if (created && (telemetryEnabled || traceActive)) {
+        created = CreateHook(mapping.sdlGlSwapBuffers, &SdlGlSwapBuffersDetour,
+                             g_sdlGlSwapBuffers, L"SDL_GL_SwapBuffers", error);
+    }
+    if (created && (telemetryEnabled || sessionActive)) {
+        created = CreateHook(mapping.sdlPollEvent, &SdlPollEventDetour,
+                             g_sdlPollEvent, L"SDL_PollEvent", error);
     }
     if (created && (telemetryEnabled || g_mouseOverlayEnabled ||
-                    g_guiMouseOverlayEnabled)) {
+                    g_guiMouseOverlayEnabled || sessionActive || raw_mouse::Installed())) {
         created = CreateHook(mapping.sdlGetRelativeMouseState,
                              &SdlGetRelativeMouseStateDetour,
                              g_sdlGetRelativeMouseState,
@@ -2394,7 +3213,7 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
     if (created &&
         (g_mouseOverlayEnabled || g_mouseAxisCorrectionEnabled ||
          g_interactionCursorInterpolationEnabled ||
-         g_guiMouseOverlayEnabled)) {
+         g_guiMouseOverlayEnabled || sessionActive)) {
         created =
             CreateHook(mapping.mouseSdlUpdate, &MouseSdlUpdateDetour,
                        g_mouseSdlUpdate, L"cMouseSDL::Update", error) &&
@@ -2409,7 +3228,8 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
     if (created && (telemetryEnabled || handsRootInterpolationEnabled ||
                     worldRootInterpolationEnabled ||
                     PoseInterpolationEnabled() ||
-                    particleInterpolationEnabled)) {
+                    particleInterpolationEnabled || traceActive ||
+                    renderListAdd != nullptr)) {
         created = CreateHook(mapping.sceneUpdateRenderList,
                              &SceneUpdateRenderListDetour,
                              g_sceneUpdateRenderList,
@@ -2442,21 +3262,28 @@ bool Install(const target::Mapping& mapping, const int reportIntervalSeconds,
                              g_meshGetModelMatrix,
                              L"cMeshEntity::GetModelMatrix", error);
     }
-    if (created && PoseInterpolationEnabled()) {
-        created =
-            CreateHook(mapping.meshUpdateGraphics,
-                       &MeshUpdateGraphicsDetour, g_meshUpdateGraphics,
-                       L"cMeshEntity::UpdateGraphics", error) &&
-            CreateHook(mapping.subMeshUpdateGraphics,
-                       &SubMeshUpdateGraphicsDetour,
-                       g_subMeshUpdateGraphics,
-                       L"cSubMeshEntity::UpdateGraphics", error);
+    if (created && PoseInterpolationEnabled() && !render_state::SkinningEnabled()) {
+        created = CreateHook(mapping.meshUpdateGraphics,
+                             &MeshUpdateGraphicsDetour, g_meshUpdateGraphics,
+                             L"cMeshEntity::UpdateGraphics", error);
     }
-    if (created && particleInterpolationEnabled) {
+    if (created && (PoseInterpolationEnabled() || render_state::SkinningEnabled())) {
         created = CreateHook(
-            mapping.particleEmitterUpdateGraphics,
+            render_state::SkinningEnabled() ? render_state::SubMeshUpdateGraphicsTarget()
+                                            : mapping.subMeshUpdateGraphics,
+            &SubMeshUpdateGraphicsDetour, g_subMeshUpdateGraphics,
+            L"cSubMeshEntity::UpdateGraphics", error);
+        render_state::SetSubMeshUpdateGraphics(
+            reinterpret_cast<void*>(g_subMeshUpdateGraphics));
+    }
+    if (created && (particleInterpolationEnabled || render_state::EffectsEnabled())) {
+        created = CreateHook(
+            render_state::EffectsEnabled() ? render_state::EmitterUpdateGraphicsTarget()
+                                           : mapping.particleEmitterUpdateGraphics,
             &ParticleUpdateGraphicsDetour, g_particleUpdateGraphics,
             L"iParticleEmitter3D::UpdateGraphics", error);
+        render_state::SetEmitterUpdateGraphics(
+            reinterpret_cast<void*>(g_particleUpdateGraphics));
     }
     if (created && imageTrailTimingEnabled) {
         created = CreateHook(

@@ -16,3 +16,4 @@
 *.ilk
 *.obj
 *.log
+__pycache__/

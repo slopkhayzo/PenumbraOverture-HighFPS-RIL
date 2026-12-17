@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     PenumbraOvertureFpsFix
-    VERSION 1.0.0
+    VERSION 2.0.0
     DESCRIPTION "High-frame-rate presentation fix for Penumbra: Overture"
     LANGUAGES C CXX
 )
@@ -31,12 +31,16 @@ add_library(PenumbraOvertureFpsFix MODULE
     src/dllmain.cpp
     src/entity_root_runtime.cpp
     src/frame_cadence.cpp
+    src/frame_capture.cpp
+    src/frame_trace.cpp
+    src/guard_thunks.cpp
     src/gui_cursor_runtime.cpp
     src/hands_runtime.cpp
     src/host_validation.cpp
     src/image_trail_runtime.cpp
     src/interaction_cursor_runtime.cpp
     src/logger.cpp
+    src/matrix_arena.cpp
     src/mesh_cache.cpp
     src/motion_blur_runtime.cpp
     src/mouse_preview_math.cpp
@@ -44,9 +48,24 @@ add_library(PenumbraOvertureFpsFix MODULE
     src/pattern_scan.cpp
     src/pose_interpolation.cpp
     src/pose_runtime.cpp
+    src/present_schedule.cpp
     src/presentation_clock.cpp
     src/post_effect_timing.cpp
+    src/render_state.cpp
+    src/render_state_camera.cpp
+    src/render_state_concurrent.cpp
+    src/render_state_lists.cpp
+    src/render_state_skinning.cpp
+    src/render_state_effects.cpp
+    src/render_state_gui.cpp
+    src/render_state_lights.cpp
+    src/melee_look.cpp
+    src/query_watch.cpp
+    src/raw_mouse.cpp
+    src/render_thread.cpp
     src/rigid_transform.cpp
+    src/session_format.cpp
+    src/session_runtime.cpp
     src/target_mapping.cpp
     src/telemetry.cpp
     src/world_runtime.cpp
@@ -74,7 +93,7 @@ target_link_options(PenumbraOvertureFpsFix PRIVATE
     /GUARD:CF
     /INCREMENTAL:NO
 )
-target_link_libraries(PenumbraOvertureFpsFix PRIVATE minhook)
+target_link_libraries(PenumbraOvertureFpsFix PRIVATE minhook opengl32)
 set_property(TARGET PenumbraOvertureFpsFix PROPERTY
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
@@ -155,6 +174,18 @@ if(BUILD_TESTING)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     )
     add_test(NAME guarded_memory COMMAND guarded_memory_tests)
+
+    add_executable(present_schedule_tests
+        tests/present_schedule_tests.cpp
+        src/present_schedule.cpp
+    )
+    target_include_directories(present_schedule_tests PRIVATE src)
+    target_compile_features(present_schedule_tests PRIVATE cxx_std_20)
+    target_compile_options(present_schedule_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    set_property(TARGET present_schedule_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME present_schedule COMMAND present_schedule_tests)
 
     add_executable(presentation_clock_tests
         tests/presentation_clock_tests.cpp
@@ -328,6 +359,45 @@ if(BUILD_TESTING)
     )
     add_test(NAME motion_blur_runtime COMMAND motion_blur_runtime_tests)
 
+    add_executable(matrix_arena_tests
+        tests/matrix_arena_tests.cpp
+        src/matrix_arena.cpp
+        src/rigid_transform.cpp
+        src/presentation_clock.cpp
+    )
+    target_include_directories(matrix_arena_tests PRIVATE src)
+    target_compile_features(matrix_arena_tests PRIVATE cxx_std_20)
+    target_compile_options(matrix_arena_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    set_property(TARGET matrix_arena_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME matrix_arena COMMAND matrix_arena_tests)
+
+    add_executable(guard_thunks_tests
+        tests/guard_thunks_tests.cpp
+        src/guard_thunks.cpp
+    )
+    target_include_directories(guard_thunks_tests PRIVATE src)
+    target_compile_features(guard_thunks_tests PRIVATE cxx_std_20)
+    target_compile_definitions(guard_thunks_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(guard_thunks_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    set_property(TARGET guard_thunks_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME guard_thunks COMMAND guard_thunks_tests)
+
+    add_executable(session_format_tests
+        tests/session_format_tests.cpp
+        src/session_format.cpp
+    )
+    target_include_directories(session_format_tests PRIVATE src)
+    target_compile_features(session_format_tests PRIVATE cxx_std_20)
+    target_compile_options(session_format_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    set_property(TARGET session_format_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME session_format COMMAND session_format_tests)
+
     add_executable(mouse_preview_math_tests
         tests/mouse_preview_math_tests.cpp
         src/mouse_preview_math.cpp
@@ -404,6 +474,35 @@ if(BUILD_TESTING)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     )
     add_test(NAME pattern_scan COMMAND pattern_scan_tests)
+
+    add_executable(raw_mouse_tests
+        tests/raw_mouse_tests.cpp
+        src/raw_mouse.cpp
+        src/pattern_scan.cpp
+        src/logger.cpp
+    )
+    target_include_directories(raw_mouse_tests PRIVATE src)
+    target_compile_features(raw_mouse_tests PRIVATE cxx_std_20)
+    target_compile_definitions(raw_mouse_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_compile_options(raw_mouse_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    target_link_libraries(raw_mouse_tests PRIVATE user32 gdi32)
+    set_property(TARGET raw_mouse_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME raw_mouse COMMAND raw_mouse_tests)
+
+    add_executable(melee_look_tests
+        tests/melee_look_tests.cpp
+        src/melee_look.cpp
+    )
+    target_include_directories(melee_look_tests PRIVATE src)
+    target_compile_features(melee_look_tests PRIVATE cxx_std_20)
+    target_compile_definitions(melee_look_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_compile_options(melee_look_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    set_property(TARGET melee_look_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME melee_look COMMAND melee_look_tests)
 
     set(POFPS_UAL_X86 "${CMAKE_SOURCE_DIR}/research/tools/ultimate-asi-loader/dinput8.dll")
     if(EXISTS "${POFPS_UAL_X86}")

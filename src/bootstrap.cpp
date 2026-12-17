@@ -1,12 +1,20 @@
 #include "bootstrap.h"
 
 #include "config.h"
+#include "frame_capture.h"
+#include "frame_trace.h"
 #include "host_validation.h"
 #include "logger.h"
+#include "query_watch.h"
+#include "raw_mouse.h"
+#include "render_state.h"
+#include "render_thread.h"
+#include "session_runtime.h"
 #include "target_mapping.h"
 #include "telemetry.h"
 
 #include <array>
+#include <bit>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -50,6 +58,107 @@ bool WaitForRuntimeModules() noexcept {
 }
 
 std::wstring BoolText(const bool value) { return value ? L"true" : L"false"; }
+
+// What the render thread adds to the hook transaction; null: not used.
+struct RenderThreadHooks {
+    void* fetchOcclusionQueries = nullptr;
+    void* renderListAdd = nullptr;
+};
+
+void DisarmRenderThread() noexcept {
+    render_state::ConfigureNothing();
+    render_thread::Configure({});
+}
+
+// The logical processors this process may run on.
+int ProcessorCount() noexcept {
+    DWORD_PTR process = 0;
+    DWORD_PTR system = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || process == 0) {
+        return 2;  // unknown, or processors in several groups
+    }
+    return std::popcount(process);
+}
+
+// Drawing on a thread of its own (render-thread plan). The shipped mode is all
+// or nothing: when any part does not match this game, none is used and the
+// game draws on its main thread, as without [RenderThread]. Single parts (some
+// keys switched off) are for tests and stay as far as they can be configured.
+RenderThreadHooks ArmRenderThread(const render_thread::Settings& settings,
+                                  const target::Mapping& mapping,
+                                  const bool renderUnlock) {
+    const bool anything = settings.enabled || settings.arena || settings.cameraProxy;
+    if (!anything) {
+        return {};
+    }
+    const auto off = [](const std::wstring& reason) {
+        DisarmRenderThread();
+        logger::Write(L"Render thread off: " + reason + L"; the game draws on its main thread.");
+        return RenderThreadHooks{};
+    };
+    if (settings.enabled && !renderUnlock) {
+        // It draws frames whenever it can; the game's 60 FPS limit is a part
+        // of the main thread's loop.
+        return off(L"it needs [Features] RenderUnlock");
+    }
+    if (settings.enabled && ProcessorCount() < 2) {
+        return off(L"the game may use only one processor");
+    }
+    target::RenderThreadMapping addresses{};
+    std::wstring error;
+    if (!target::ResolveRenderThreadMapping(GetModuleHandleW(nullptr), addresses, error)) {
+        return off(error);
+    }
+    RenderThreadHooks hooks{};
+    std::wstring missing;
+    const auto part = [&missing](const bool wanted, const bool configured, const wchar_t* name) {
+        if (wanted && !configured) {
+            missing += (missing.empty() ? L"" : L", ") + std::wstring(name);
+        }
+    };
+    if (settings.arena) {
+        render_state::Configure(true);
+        render_state::ConfigureDeferredDeletes(settings.deferDeletes);
+        hooks.renderListAdd = addresses.renderListAdd;
+    }
+    part(settings.cameraProxy,
+         settings.cameraProxy && render_state::ConfigureCamera(true, mapping.sceneRender),
+         L"camera");
+    part(settings.twoLists,
+         settings.twoLists && render_state::CameraProxyEnabled() &&
+             render_state::ConfigureLists(true),
+         L"render lists");
+    const bool copies = settings.arena && render_state::ListsEnabled();
+    part(settings.lights, settings.lights && copies && render_state::ConfigureLights(true),
+         L"lights");
+    part(settings.effects, settings.effects && copies && render_state::ConfigureEffects(true),
+         L"effects");
+    part(settings.skinning, settings.skinning && copies && render_state::ConfigureSkinning(true),
+         L"skinning");
+    part(settings.gui, settings.gui && copies && render_state::ConfigureGui(true), L"GUI");
+    if (settings.Complete()) {
+        part(true, missing.empty() && render_state::ConcurrentAvailable(),
+             L"resources and updater");
+        if (!missing.empty()) {
+            return off(L"this game's code differs (" + missing + L")");
+        }
+    } else if (!missing.empty()) {
+        logger::Write(L"Render state, parts not available: " + missing + L".");
+    }
+    if (settings.enabled && !query_watch::Configure(settings.testLostQueries)) {
+        return off(L"this game's code differs (occlusion queries)");
+    }
+    if (settings.enabled) {
+        hooks.fetchOcclusionQueries = addresses.fetchOcclusionQueries;
+        render_thread::Configure(settings);
+    }
+    logger::Write(settings.Complete()
+                      ? L"Render thread: on; it takes over after " +
+                            std::to_wstring(settings.activateFrames) +
+                            L" frames without drawing from the game's own thread."
+                      : L"Render thread: test configuration, not all parts are on.");
+    return hooks;
+}
 
 std::wstring PointerText(const void* pointer) {
     std::wostringstream stream;
@@ -176,7 +285,57 @@ DWORD WINAPI BootstrapThread(void* const parameter) noexcept {
                   PointerText(mapping.rendererPostEffectsRenderImageTrail));
     logger::Write(L"Motion-blur mapping accepted: cRendererPostEffects::RenderMotionBlur=" +
                   PointerText(mapping.rendererPostEffectsRenderMotionBlur));
-    if (!settings.telemetry && !settings.features.renderUnlock &&
+    // Recorded test sessions and the frame trace (render-thread plan, Phase 0).
+    bool sessionActive = false;
+    const session::Settings sessionSettings = session::LoadSettings(iniPath);
+    session::SetFrameCap(sessionSettings.frameCap);
+    if (sessionSettings.mode != session::Mode::off) {
+        target::SessionMapping sessionMapping{};
+        std::wstring sessionError;
+        session::GameAccess access{};
+        if (target::ResolveSessionMapping(GetModuleHandleW(nullptr),
+                                          sessionMapping, sessionError)) {
+            access.mainMenuSetActive = sessionMapping.mainMenuSetActive;
+            access.saveHandlerLoadGameFromFile =
+                sessionMapping.saveHandlerLoadGameFromFile;
+            access.initSaveHandler = 0x19C;
+            access.initMainMenu = 0x1D8;
+            access.mainMenuActive = 0xC0;
+            access.saveHandlerSaveDir = 0x28;
+            sessionActive = session::Configure(sessionSettings, access, sessionError);
+        }
+        if (sessionActive) {
+            logger::Write(std::wstring(L"Session ") +
+                          session::ModeName(sessionSettings.mode) +
+                          L" armed: load " + sessionSettings.load + L" from " +
+                          sessionSettings.saveDir + L" once the main menu is up.");
+        } else {
+            logger::Write(L"Session disabled: " + sessionError);
+        }
+    }
+    frame_capture::Configure(frame_capture::LoadSettings(iniPath));
+    if (frame_capture::Enabled()) {
+        logger::Write(L"Frame captures on (session ticks, alpha forced to 1 on capture frames).");
+    }
+    std::array<wchar_t, 1024> traceBuffer{};
+    const DWORD traceLength = GetPrivateProfileStringW(
+        L"Trace", L"File", L"", traceBuffer.data(),
+        static_cast<DWORD>(traceBuffer.size()), iniPath.c_str());
+    const std::wstring tracePath(traceBuffer.data(), traceLength);
+    bool traceActive = false;
+    if (!tracePath.empty()) {
+        traceActive = frame_trace::Start(tracePath);
+        logger::Write(traceActive ? L"Frame trace: " + tracePath
+                                  : L"Frame trace could not be opened: " + tracePath);
+    }
+
+    const render_thread::Settings renderThreadSettings = render_thread::LoadSettings(iniPath);
+    RenderThreadHooks renderThreadHooks =
+        ArmRenderThread(renderThreadSettings, mapping, settings.features.renderUnlock);
+
+    if (!sessionActive && !traceActive && renderThreadHooks.fetchOcclusionQueries == nullptr &&
+        renderThreadHooks.renderListAdd == nullptr &&
+        !settings.telemetry && !settings.features.renderUnlock &&
         !settings.features.cameraInterpolation &&
         !settings.features.handsRootInterpolation &&
         !settings.features.worldRootInterpolation &&
@@ -189,28 +348,54 @@ DWORD WINAPI BootstrapThread(void* const parameter) noexcept {
         !settings.features.mouseOverlay &&
         !settings.features.mouseAxisCorrection &&
         !settings.features.interactionCursorInterpolation &&
-        !settings.features.guiMouseOverlay) {
+        !settings.features.guiMouseOverlay && !settings.features.rawMouse) {
         logger::Write(L"Diagnostic mapping complete. Telemetry is disabled; no hooks installed.");
         return 0;
     }
 
+    if (settings.features.rawMouse) {
+        std::wstring rawError;
+        logger::Write(raw_mouse::Install(mapping.sdlGetRelativeMouseState, rawError)
+                          ? std::wstring(L"Raw mouse: mouse motion comes from raw input.")
+                          : L"Raw mouse off: " + rawError + L"; SDL's motion is used.");
+    }
+
     std::wstring telemetryError;
-    if (!telemetry::Install(mapping, settings.reportIntervalSeconds,
-                            settings.telemetry, settings.features.renderUnlock,
-                            settings.features.cameraInterpolation,
-                            settings.features.handsRootInterpolation,
-                            settings.features.worldRootInterpolation,
-                            settings.features.handsPoseInterpolation,
-                            settings.features.worldPoseInterpolation,
-                            settings.features.ragdollPoseInterpolation,
-                            settings.features.particleInterpolation,
-                            settings.features.imageTrailTiming,
-                            settings.features.motionBlurTiming,
-                            settings.features.mouseOverlay,
-                            settings.features.mouseAxisCorrection,
-                            settings.features.interactionCursorInterpolation,
-                            settings.features.guiMouseOverlay,
-                            telemetryError)) {
+    const auto install = [&] {
+        return telemetry::Install(
+            mapping, settings.reportIntervalSeconds,
+            settings.telemetry, settings.features.renderUnlock,
+            settings.features.cameraInterpolation,
+            settings.features.handsRootInterpolation,
+            settings.features.worldRootInterpolation,
+            settings.features.handsPoseInterpolation,
+            settings.features.worldPoseInterpolation,
+            settings.features.ragdollPoseInterpolation,
+            settings.features.particleInterpolation,
+            settings.features.imageTrailTiming,
+            settings.features.motionBlurTiming,
+            settings.features.mouseOverlay,
+            settings.features.mouseAxisCorrection,
+            settings.features.interactionCursorInterpolation,
+            settings.features.guiMouseOverlay,
+            sessionActive, traceActive,
+            renderThreadHooks.fetchOcclusionQueries, renderThreadHooks.renderListAdd,
+            renderThreadHooks.fetchOcclusionQueries != nullptr && renderThreadSettings.loop &&
+            renderThreadSettings.concurrent,
+            renderThreadSettings.presentDelayMs,
+            telemetryError);
+    };
+    bool installed = install();
+    if (!installed && (renderThreadHooks.fetchOcclusionQueries != nullptr ||
+                       renderThreadHooks.renderListAdd != nullptr)) {
+        logger::Write(L"Render thread off: its hooks could not be installed (" +
+                      telemetryError + L"); the game draws on its main thread.");
+        DisarmRenderThread();
+        renderThreadHooks = {};
+        telemetryError.clear();
+        installed = install();
+    }
+    if (!installed) {
         logger::Write(L"Telemetry hook transaction failed closed: " + telemetryError);
         return 5;
     }
@@ -243,6 +428,7 @@ DWORD WINAPI BootstrapThread(void* const parameter) noexcept {
                   BoolText(settings.features.interactionCursorInterpolation) +
                   L", GUI mouse overlay=" +
                   BoolText(settings.features.guiMouseOverlay) +
+                  L", raw mouse=" + BoolText(raw_mouse::Installed()) +
                   L".");
     return 0;
 }

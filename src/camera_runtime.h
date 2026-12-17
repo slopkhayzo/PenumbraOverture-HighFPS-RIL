@@ -32,6 +32,12 @@ enum class FrameResult : std::uint32_t {
 class Runtime {
   public:
     void Configure(const Functions& functions) noexcept;
+    // Render-thread plan, Phase 4: when set, Apply, ApplyAngularPreview and
+    // Restore write the pose into this camera (a render-owned proxy with the
+    // live camera's layout) directly, with the setters' clamping, and leave
+    // the live camera alone. The authoritative pose is still read from the
+    // scene's live camera.
+    void SetWriteTarget(void* proxy) noexcept { writeTarget_ = proxy; }
     void Reset() noexcept;
     [[nodiscard]] FrameResult CaptureCompletedTick(
         std::uint64_t tickSerial, std::uint64_t clockGeneration) noexcept;
@@ -63,6 +69,7 @@ class Runtime {
     void* scene_ = nullptr;
     void* camera_ = nullptr;
     void* overriddenCamera_ = nullptr;
+    void* writeTarget_ = nullptr;
     Pose authoritativePose_{};
     AngularLimits authoritativeLimits_{};
     bool overrideActive_ = false;
